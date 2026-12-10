@@ -50,6 +50,10 @@ p{margin:0 0 10px}
 .btn-sm{padding:6px 10px;font-size:13px;border-radius:8px}
 .btn-block{width:100%}
 .btn[disabled]{opacity:.55;cursor:not-allowed}
+/* Meta Ads: botão oficial "Conectar com o Facebook" (azul do Facebook) */
+.btn-facebook{background:#1877f2;border-color:#1877f2;color:#fff;font-weight:700}
+.btn-facebook:hover{background:#166fe0;color:#fff}
+.ok-text{background:rgb(67 181 129 / .14);color:var(--ok);border:1px solid rgb(67 181 129 / .35);padding:10px 12px;border-radius:10px;font-size:14px}
 
 /* Cabeçalho de vista: eyebrow dourada + título grande */
 .view-eyebrow{font-size:12px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin:0 0 6px}
