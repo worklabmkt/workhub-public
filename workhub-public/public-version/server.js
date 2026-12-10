@@ -313,7 +313,13 @@ async function getMetaToken(companyId) {
   } catch { return null; }
 }
 async function storeMetaToken(companyId, token, expiresInSeconds, fbUser) {
-  const expiresAt = expiresInSeconds ? new Date(Date.now() + Number(expiresInSeconds) * 1000).toISOString() : null;
+  // Se a nova expiração for desconhecida, mantém a que já estava guardada
+  // em vez de a apagar (um token antigo sem data não deve ficar "sem validade").
+  let expiresAt = expiresInSeconds ? new Date(Date.now() + Number(expiresInSeconds) * 1000).toISOString() : null;
+  if (!expiresAt) {
+    const existing = await db.findOne('meta_oauth_tokens', { company_id: companyId }).catch(() => null);
+    if (existing && existing.token_expires_at) expiresAt = existing.token_expires_at;
+  }
   return db.upsert('meta_oauth_tokens', 'company_id', {
     company_id: companyId,
     access_token_encrypted: encryptMetaToken(token),
@@ -325,12 +331,15 @@ async function storeMetaToken(companyId, token, expiresInSeconds, fbUser) {
   });
 }
 // Troca o token curto por um de longa duração (~60 dias) e renova-o quando
-// faltar menos de 7 dias para expirar.
+// faltar menos de 7 dias para expirar. Quando não há data de expiração
+// guardada (tokens antigos), o token é usado como está — NÃO se tenta a
+// troca em cada chamada: uma troca falhada não pode invalidar o token atual.
 async function ensureFreshMetaToken(companyId) {
   const tok = await getMetaToken(companyId);
   if (!tok) return null;
   const exp = tok.token_expires_at ? new Date(tok.token_expires_at) : null;
-  if (exp && exp.getTime() - Date.now() > 7 * 24 * 60 * 60 * 1000) return tok;
+  if (!exp) return tok;
+  if (exp.getTime() - Date.now() > 7 * 24 * 60 * 60 * 1000) return tok;
   try {
     const qs = new URLSearchParams({
       grant_type: 'fb_exchange_token', client_id: process.env.META_APP_ID,
@@ -344,6 +353,51 @@ async function ensureFreshMetaToken(companyId) {
     }
   } catch (e) { console.error('[meta] renovação do token falhou:', e.message); }
   return tok; // usa o token atual enquanto for válido
+}
+// Token da Página (obrigatório para ler formulários e leads do Meta).
+// Primeiro procura o token guardado no login; se não houver, vai buscá-lo
+// a /me/accounts com o token do utilizador e guarda-o para as próximas vezes.
+async function getPageToken(companyId, pageId, userToken) {
+  if (!pageId) return null;
+  const rows = await db.list('meta_page_tokens', { company_id: companyId }).catch(() => []);
+  const row = rows.find((t) => String(t.page_id) === String(pageId));
+  if (row && row.access_token_encrypted) {
+    try { return decryptMetaToken(row.access_token_encrypted); } catch { /* cai para o /me/accounts abaixo */ }
+  }
+  if (!userToken) return null;
+  try {
+    const pages = await graphGet('/me/accounts', userToken, { fields: 'id,name,access_token', limit: 50 });
+    for (const p of (pages.data || [])) {
+      if (!p.access_token) continue;
+      const ex = rows.find((t) => String(t.page_id) === String(p.id));
+      if (ex) await db.update('meta_page_tokens', ex.id, { access_token_encrypted: encryptMetaToken(p.access_token), page_name: p.name }).catch(() => {});
+      else await db.insert('meta_page_tokens', { company_id: companyId, page_id: p.id, page_name: p.name, access_token_encrypted: encryptMetaToken(p.access_token) }).catch(() => {});
+      if (String(p.id) === String(pageId)) return p.access_token;
+    }
+  } catch (e) { console.error('[meta] listar Páginas para token falhou:', e.message); }
+  return null;
+}
+// Resposta de erro do Meta com a causa real, em vez de dizer "expirou"
+// para tudo. Só o código 190 com subcódigo de token expirado/inválido
+// (463/467) é "ligação expirada"; o resto diz o que falhou de facto.
+function metaErrorResponse(res, e, context) {
+  if (e && e.metaCode === 190) {
+    const msg = String(e.message || '');
+    if (e.metaSubcode === 463 || e.metaSubcode === 467 || /expir/i.test(msg)) {
+      return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
+    }
+    if (/Page access token/i.test(msg)) {
+      return sendError(res, 502, 'O Facebook exige o token da Página para esta operação. Desliga e volta a ligar o Facebook para renovar os tokens da Página.');
+    }
+    return sendError(res, 401, 'A ligação ao Facebook falhou (' + msg + '). Volta a ligar.');
+  }
+  if (e && (e.metaCode === 200 || e.metaCode === 10)) {
+    return sendError(res, 502, 'O Facebook não autorizou esta operação. Verifica se a permissão leads_retrieval (e ads_read) foi aprovada na app do Meta e aceite ao ligar o Facebook.');
+  }
+  if (e && e.metaCode === 100) {
+    return sendError(res, 502, 'O Facebook recusou o pedido: ' + (e.message || 'pedido inválido.'));
+  }
+  return sendError(res, 502, context + ': ' + ((e && e.message) || 'erro desconhecido.'));
 }
 function normalizeAdAccountId(raw) {
   if (!raw) return null;
@@ -474,7 +528,9 @@ function mapMetaLeadFields(fieldData, extra) {
 // Puxa os leads do formulário escolhido (GET /{form_id}/leads) e importa os novos.
 async function syncMetaFormLeads(companyId, cfg, tok) {
   if (!cfg || !cfg.form_id || !tok) return { imported: 0, duplicates: 0, invalid: 0, received: 0 };
-  const data = await graphGet('/' + cfg.form_id + '/leads', tok.access_token, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id', limit: 100 });
+  // Ler os leads do formulário também exige o token da Página.
+  const pageToken = cfg.page_id ? await getPageToken(companyId, cfg.page_id, tok.access_token) : null;
+  const data = await graphGet('/' + cfg.form_id + '/leads', pageToken || tok.access_token, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id', limit: 100 });
   const campNames = {};
   try {
     const ins = await fetchMetaInsights(companyId, cfg, { force: false });
@@ -1555,25 +1611,28 @@ async function handleRequest(req, res) {
           pages: (pages.data || []).map((p) => ({ id: p.id, name: p.name, category: p.category })),
         });
       } catch (e) {
-        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
-        return sendError(res, 502, 'Não foi possível ler as contas do Facebook: ' + e.message);
+        return metaErrorResponse(res, e, 'Não foi possível ler as contas do Facebook');
       }
     }
     // GET /api/crm/meta/oauth/forms?page_id=... — formulários de leads da Página.
+    // O Meta exige o TOKEN DA PÁGINA para ler leadgen_forms: com o token do
+    // utilizador o Meta devolve o erro 190 ("This method must be called with
+    // a Page access token"), que antes era mostrado como "ligação expirada".
     if (method === 'GET' && pathname === '/api/crm/meta/oauth/forms') {
       const pageId = q.get('page_id');
       if (!pageId) return sendError(res, 400, 'page_id é obrigatório.');
       const tok = await ensureFreshMetaToken(companyId);
       if (!tok) return sendError(res, 401, 'Facebook não ligado. Clica em "Conectar com o Facebook".');
+      const pageToken = await getPageToken(companyId, pageId, tok.access_token);
+      if (!pageToken) return sendError(res, 502, 'Não há token da Página guardado para esta Página. Desliga e volta a ligar o Facebook para renovar os tokens da Página.');
       try {
-        const data = await graphGet('/' + pageId + '/leadgen_forms', tok.access_token, { fields: 'id,name,status,leads_count,created_time', limit: 50 });
+        const data = await graphGet('/' + pageId + '/leadgen_forms', pageToken, { fields: 'id,name,status,leads_count,created_time', limit: 50 });
         return sendJson(res, 200, {
           ok: true,
           forms: (data.data || []).map((f) => ({ id: f.id, name: f.name, status: f.status, leads_count: f.leads_count || 0 })),
         });
       } catch (e) {
-        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
-        return sendError(res, 502, 'Não foi possível ler os formulários: ' + e.message);
+        return metaErrorResponse(res, e, 'Não foi possível ler os formulários');
       }
     }
     // POST /api/crm/meta/oauth/select — escolhe conta de anúncios + Página + formulário.
@@ -1609,8 +1668,7 @@ async function handleRequest(req, res) {
         const data = await fetchMetaInsights(companyId, cfg, { force: q.get('force') === '1' });
         return sendJson(res, 200, { ok: true, ...data });
       } catch (e) {
-        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
-        return sendError(res, 502, 'Não foi possível ler os dados do Meta: ' + e.message);
+        return metaErrorResponse(res, e, 'Não foi possível ler os dados do Meta');
       }
     }
     // POST /api/crm/meta/sync — atualiza insights + puxa os leads do formulário.
@@ -1619,8 +1677,7 @@ async function handleRequest(req, res) {
       const tok = await ensureFreshMetaToken(companyId);
       let insights = null;
       try { insights = await fetchMetaInsights(companyId, cfg, { force: true }); } catch (e) {
-        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
-        return sendError(res, 502, 'Não foi possível ler os dados do Meta: ' + e.message);
+        return metaErrorResponse(res, e, 'Não foi possível ler os dados do Meta');
       }
       let leadSync = { imported: 0, duplicates: 0, invalid: 0, received: 0 };
       if (tok && cfg && cfg.form_id) {
