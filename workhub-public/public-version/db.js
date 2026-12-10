@@ -37,6 +37,7 @@ const COLUMNS = {
   companies: {
     id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', contact_name: 'TEXT',
     email: 'TEXT', status: "TEXT NOT NULL DEFAULT 'pending_approval'",
+    status_reason: 'TEXT', status_reason_at: 'TEXT',
     created_at: 'TEXT NOT NULL',
   },
   leads: {
@@ -84,11 +85,13 @@ const COLUMNS = {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT', title: 'TEXT NOT NULL',
     value_cents: 'INTEGER NOT NULL DEFAULT 0', months: 'INTEGER',
     status: "TEXT NOT NULL DEFAULT 'active'", created_at: 'TEXT NOT NULL',
+    start_date: 'TEXT', notes: 'TEXT',
   },
   finance_entries: {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT', kind: "TEXT NOT NULL DEFAULT 'receivable'",
     description: 'TEXT NOT NULL', amount_cents: 'INTEGER NOT NULL DEFAULT 0',
     due_date: 'TEXT', paid: 'BOOLEAN NOT NULL DEFAULT false',
+    contract_id: 'TEXT',
     created_at: 'TEXT NOT NULL',
   },
   whatsapp_conversations: {
@@ -171,6 +174,12 @@ async function initPostgres() {
   // anteriores do insert() tentavam gravar uma. Garante que a coluna existe
   // para que o login não falhe, seja qual for a versão do insert em execução.
   await pool.query('ALTER TABLE "sessions" ADD COLUMN IF NOT EXISTS "id" TEXT');
+  // Colunas acrescentadas depois da criação inicial (contrato da API do Muse).
+  await pool.query('ALTER TABLE "companies" ADD COLUMN IF NOT EXISTS "status_reason" TEXT');
+  await pool.query('ALTER TABLE "companies" ADD COLUMN IF NOT EXISTS "status_reason_at" TEXT');
+  await pool.query('ALTER TABLE "contracts" ADD COLUMN IF NOT EXISTS "start_date" TEXT');
+  await pool.query('ALTER TABLE "contracts" ADD COLUMN IF NOT EXISTS "notes" TEXT');
+  await pool.query('ALTER TABLE "finance_entries" ADD COLUMN IF NOT EXISTS "contract_id" TEXT');
 }
 
 function pgRow(table, row) {
@@ -321,7 +330,9 @@ async function update(table, id, patch) {
   const changes = { ...patch };
   if (table === 'leads') changes.updated_at = nowIso();
   delete changes.id;
-  delete changes.company_id; // company_id nunca muda via update genérico
+  // Só os leads nunca mudam de empresa via update genérico; o dono pode
+  // mover um contrato para outra empresa pelo PUT de contratos (server.js).
+  if (table === 'leads') delete changes.company_id;
 
   if (usePostgres) {
     const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
