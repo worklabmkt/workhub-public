@@ -44,6 +44,7 @@ const COLUMNS = {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', name: 'TEXT',
     phone: 'TEXT', email: 'TEXT', company_name: 'TEXT',
     stage: "TEXT NOT NULL DEFAULT 'novo'", source: 'TEXT',
+    value_cents: 'INTEGER NOT NULL DEFAULT 0', assigned_to: 'TEXT',
     meta_lead_id: 'TEXT', meta_campaign_id: 'TEXT', meta_campaign_name: 'TEXT',
     campaign: 'TEXT', adset: 'TEXT', ad: 'TEXT', lead_date: 'TEXT',
     notes: 'TEXT', custom_fields: 'JSONB NOT NULL DEFAULT \'{}\'',
@@ -180,6 +181,9 @@ async function initPostgres() {
   await pool.query('ALTER TABLE "contracts" ADD COLUMN IF NOT EXISTS "start_date" TEXT');
   await pool.query('ALTER TABLE "contracts" ADD COLUMN IF NOT EXISTS "notes" TEXT');
   await pool.query('ALTER TABLE "finance_entries" ADD COLUMN IF NOT EXISTS "contract_id" TEXT');
+  // Valor por lead e responsável (equipa) — Dashboard do cliente como no Muse.
+  await pool.query('ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "value_cents" INTEGER NOT NULL DEFAULT 0');
+  await pool.query('ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "assigned_to" TEXT');
 }
 
 function pgRow(table, row) {
