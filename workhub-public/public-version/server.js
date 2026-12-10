@@ -166,6 +166,49 @@ function publicCompany(c) {
 }
 function publicLead(l) { return l; }
 
+// Etiqueta do estado da ligação Meta, como no WorkHub do Muse (pt-BR).
+function metaLabel(cfg) {
+  if (!cfg) return 'Meta por ligar';
+  const s = String(cfg.status || '').trim().toLowerCase();
+  if (s === 'connected' || s === 'pronta' || s === 'pronta_para_receber' || s === 'pronta para receber') return 'Meta pronta para receber';
+  if (s === 'awaiting' || s === 'aguardar' || s === 'a aguardar o serviço externo') return 'Meta a aguardar serviço';
+  if (s === 'por_ligar' || s === 'por ligar' || s === 'not_connected') return 'Meta por ligar';
+  return cfg.status;
+}
+// Resumo de uma empresa para o Painel da Worklab: leads, Meta e acesso.
+async function ownerCompanySummaries(companies, allLeads) {
+  const leads = allLeads || await db.list('leads');
+  const out = [];
+  for (const c of companies) {
+    const cfg = await db.findOne('meta_configs', { company_id: c.id }).catch(() => null);
+    const access = await db.getCompanyAccess(c.id).catch(() => null);
+    out.push({
+      id: c.id, name: c.name, contact_name: c.contact_name || '', email: c.email || '',
+      status: c.status || 'active',
+      leads_count: leads.filter((l) => l.company_id === c.id).length,
+      // A versão pública não guarda valor por lead: em aberto/ganhos são
+      // R$ 0,00 até existir um campo de valor no lead. Nunca inventar.
+      open_value_cents: 0,
+      won_value_cents: 0,
+      meta_status: cfg ? (cfg.status || 'connected') : null,
+      meta_label: metaLabel(cfg),
+      access_active: Boolean(access && access.active),
+      access_label: !access ? 'Acesso por definir' : (access.active ? 'Acesso ativo' : 'Acesso inativo'),
+    });
+  }
+  return out;
+}
+// Texto curto de um registo de auditoria, a partir dos detalhes guardados.
+function auditDetail(a) {
+  const d = a.details || {};
+  if (typeof d === 'string') return d;
+  if (d.name) return String(d.name);
+  if (d.email) return String(d.email);
+  const keys = Object.keys(d);
+  if (!keys.length) return '';
+  return keys.map((k) => k + ': ' + d[k]).join(' · ');
+}
+
 // ---------------------------------------------------------------------------
 // Templates de projeto (tarefas padrão por tipo de serviço)
 // ---------------------------------------------------------------------------
@@ -389,16 +432,46 @@ async function handleRequest(req, res) {
       const finance = await db.list('finance_entries');
       const activeContracts = contracts.filter((c) => c.status === 'active');
       const recurringRevenueCents = activeContracts.reduce((s, c) => s + (Number(c.value_cents) || 0), 0);
-      const receivablesOpenCents = finance.filter((f) => f.kind === 'receivable' && !f.paid).reduce((s, f) => s + (Number(f.amount_cents) || 0), 0);
+      const openReceivables = finance.filter((f) => f.kind === 'receivable' && !f.paid);
+      const receivablesOpenCents = openReceivables.reduce((s, f) => s + (Number(f.amount_cents) || 0), 0);
+      const today = new Date().toISOString().slice(0, 10);
+      const overdueReceivables = openReceivables.filter((f) => f.due_date && f.due_date < today);
+      const overdueReceivablesCents = overdueReceivables.reduce((s, f) => s + (Number(f.amount_cents) || 0), 0);
       const won = leads.filter((l) => l.stage === 'venda_realizada').length;
+      // Os leads da versão pública não têm valor de venda registado — nunca
+      // inventar: os valores em aberto/ganhos são R$ 0,00 até existir um
+      // campo de valor no lead (ver relatório final).
+      const wonValueCents = 0;
+      const openValueCents = 0;
+      const summaries = await ownerCompanySummaries(companies, leads);
+      const auditRows = await db.list('audit_log');
       return sendJson(res, 200, {
         ok: true,
+        // Campos antigos (compatibilidade).
         companies: companies.length,
         companies_by_status: COMPANY_STATUSES.reduce((o, s) => ({ ...o, [s]: companies.filter((c) => c.status === s).length }), {}),
         leads: leads.length,
         recurring_revenue_cents: recurringRevenueCents,
         receivables_open_cents: receivablesOpenCents,
         won_sales: won,
+        // Campos do Painel da Worklab (como no WorkHub do Muse).
+        total_companies: companies.length,
+        active_companies: companies.filter((c) => c.status === 'active').length,
+        total_leads: leads.length,
+        active_contracts: activeContracts.length,
+        open_receivables_count: openReceivables.length,
+        overdue_receivables_count: overdueReceivables.length,
+        overdue_receivables_cents: overdueReceivablesCents,
+        // Os leads não têm valor de venda registado — nunca inventar:
+        // vendas ganhas em valor é R$ 0,00 até haver valores registados.
+        won_sales_value_cents: wonValueCents,
+        open_value_cents: openValueCents,
+        leads_by_company: summaries.map((c) => ({ name: c.name, count: c.leads_count })),
+        recent_activity: auditRows.slice(0, 8).map((a) => ({
+          created_at: a.created_at, action: a.action, actor: a.actor || 'sistema',
+          detail: auditDetail(a),
+        })),
+        company_list: summaries,
       });
     }
     // GET/POST /api/owner/finance
@@ -425,7 +498,13 @@ async function handleRequest(req, res) {
     // GET /api/owner/audit
     if (method === 'GET' && pathname === '/api/owner/audit') {
       const rows = await db.list('audit_log');
-      return sendJson(res, 200, { ok: true, audit: rows.slice(0, 200) });
+      return sendJson(res, 200, {
+        ok: true,
+        audit: rows.slice(0, 200).map((a) => ({
+          created_at: a.created_at, action: a.action, actor: a.actor || 'sistema',
+          detail: auditDetail(a), company_id: a.company_id || null,
+        })),
+      });
     }
     // POST /api/owner/companies/:id/access
     if (method === 'POST' && parts.length === 5 && parts[2] === 'companies' && parts[4] === 'access') {
@@ -439,7 +518,7 @@ async function handleRequest(req, res) {
     }
     // /api/owner/companies (lista e criação)
     if (pathname === '/api/owner/companies') {
-      if (method === 'GET') return sendJson(res, 200, { ok: true, companies: await db.list('companies') });
+      if (method === 'GET') return sendJson(res, 200, { ok: true, companies: await ownerCompanySummaries(await db.list('companies')) });
       if (method === 'POST') {
         if (!body.name) return sendError(res, 400, 'name é obrigatório.');
         const company = await db.insert('companies', { name: body.name, contact_name: body.contact_name || '', email: body.email || '', status: COMPANY_STATUSES.includes(body.status) ? body.status : 'pending_approval' });
