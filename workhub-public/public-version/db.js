@@ -62,6 +62,9 @@ const COLUMNS = {
   meta_configs: {
     company_id: 'TEXT PRIMARY KEY', ad_account_id: 'TEXT', page_name: 'TEXT',
     page_id: 'TEXT', form_name: 'TEXT', form_id: 'TEXT',
+    // Campanha escolhida (OAuth): o relatório e a sincronização mostram
+    // só esta campanha, e não todas as que usam o formulário.
+    campaign_id: 'TEXT', campaign_name: 'TEXT',
     field_mapping: 'JSONB NOT NULL DEFAULT \'{}\'', status: 'TEXT',
     last_sync_at: 'TEXT',
     // Ligação OAuth com o Facebook (ver server.js — secção Meta OAuth).
@@ -208,6 +211,8 @@ async function initPostgres() {
   await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "facebook_user_name" TEXT');
   await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "connected_at" TEXT');
   await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "oauth_status" TEXT');
+  await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "campaign_id" TEXT');
+  await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "campaign_name" TEXT');
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "meta_campaign_id" TEXT');
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "reach" INTEGER NOT NULL DEFAULT 0');
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "status" TEXT');
