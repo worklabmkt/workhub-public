@@ -233,22 +233,78 @@
   }
 
   /* ================= OWNER ================= */
+  /* ================= OWNER — Painel da Worklab (como no WorkHub do Muse) ================= */
+  function statusLabel(status) {
+    return { pending_approval: 'Pendente', active: 'Ativa', suspended: 'Suspensa', closed: 'Encerrada' }[status] || status || '—';
+  }
+  function fmtDateTimeBR(v) {
+    if (!v) return '—';
+    var d = new Date(v);
+    return isNaN(d) ? esc(v) : d.toLocaleString('pt-BR');
+  }
   async function renderOwnerDashboard(viewEl) {
     var data;
     try { data = await get('/api/owner/overview'); } catch (e) { throw e; }
     var o = data || {};
-    viewEl.innerHTML = viewHead('Painel da Worklab', 'Visão geral de todas as empresas, leads e valores.') +
+    var totalCompanies = o.total_companies != null ? o.total_companies : (o.companies != null ? o.companies : null);
+    var totalLeads = o.total_leads != null ? o.total_leads : o.leads;
+    var activeContracts = o.active_contracts != null ? o.active_contracts : null;
+    var recurring = o.recurring_revenue_cents != null ? o.recurring_revenue_cents / 100 : null;
+    var receivables = o.receivables_open_cents != null ? o.receivables_open_cents / 100 : null;
+    var overdueCount = o.overdue_receivables_count != null ? o.overdue_receivables_count : null;
+    var overdueValue = o.overdue_receivables_cents != null ? o.overdue_receivables_cents / 100 : null;
+    var wonValue = o.won_sales_value_cents != null ? o.won_sales_value_cents / 100 : null;
+    var openValue = o.open_value_cents != null ? o.open_value_cents / 100 : null;
+    var companyList = o.company_list || [];
+    var pending = companyList.filter(function (c) { return c.status === 'pending_approval'; });
+    var recent = o.recent_activity || [];
+    var html = viewHead('Sistema Worklab', 'Área só sua: todas as empresas clientes, contratos e o financeiro da Worklab.') +
       '<div class="grid grid-4">' +
-      statCard('Empresas', num(o.total_companies != null ? o.total_companies : (o.companies ? o.companies.length : null))) +
-      statCard('Empresas ativas', num(o.active_companies)) +
-      statCard('Leads (total)', num(o.total_leads)) +
-      statCard('Receita', money(o.total_revenue != null ? o.total_revenue : o.revenue)) +
+      statCard('Empresas clientes', num(totalCompanies), totalLeads != null ? (totalLeads === 1 ? '1 lead em todos os CRMs' : num(totalLeads) + ' leads em todos os CRMs') : null) +
+      statCard('Receita recorrente', activeContracts ? money(recurring) : '—', activeContracts != null ? activeContracts + ' contrato(s) ativo(s)' : null) +
+      statCard('A receber em aberto', receivables ? money(receivables) : '—', overdueCount ? money(overdueValue) + ' em atraso' : 'sem valores atrasados') +
+      statCard('Vendas ganhas nos CRMs', money(wonValue), openValue != null ? money(openValue) + ' em negociação' : null) +
       '</div>' +
-      '<div class="grid grid-2 mt">' +
-      '<div class="card"><h3>Leads por empresa</h3>' + renderKeyList(o.leads_by_company || o.by_company, 'Ainda não há leads registados em nenhuma empresa.') + '</div>' +
-      '<div class="card"><h3>Atividade recente</h3>' + renderKeyList(o.recent_activity || o.recent, 'Ainda não há atividade recente registada.') + '</div>' +
-      '</div>' +
-      '<p class="small muted mt">Os valores acima vêm do servidor. Se algum valor aparecer como “—”, significa que o servidor ainda não o devolveu.</p>';
+      '<div class="card mt"><div class="view-head"><div><h3>Empresas cadastradas</h3></div>' +
+      '<div class="actions"><a class="btn btn-outline btn-sm" href="#/owner/empresas">Gerir empresas ›</a></div></div>' +
+      (companyList.length ? '<div class="grid grid-2">' + companyList.map(companyCard).join('') + '</div>'
+        : emptyState('Ainda não há empresas cadastradas', 'Cadastre a primeira empresa cliente em Empresas.')) + '</div>';
+    if (pending.length) {
+      html += '<div class="card mt"><h3>Empresas aguardando aprovação</h3>' +
+        pending.map(function (c) { return '<div class="list-item"><span><strong>' + esc(c.name) + '</strong><br><span class="small muted">' + esc(c.email || '') + '</span></span><a class="btn btn-sm btn-outline" href="#/owner/empresas">Aprovar em Empresas</a></div>'; }).join('') + '</div>';
+    }
+    html += '<div class="card mt"><h3>Auditoria recente</h3>' +
+      (recent.length ? recent.slice(0, 12).map(function (a) {
+        return '<div class="list-item"><span><strong>' + esc(a.action || '—') + '</strong>' +
+          (a.detail ? '<br><span class="small muted">' + esc(a.detail) + '</span>' : '') + '</span>' +
+          '<span class="small muted" style="text-align:right">' + esc(a.actor || '') + '<br>' + fmtDateTimeBR(a.created_at) + '</span></div>';
+      }).join('') : emptyState('Ainda não há eventos registrados', 'As ações no sistema vão aparecer aqui quando forem registradas.')) + '</div>';
+    html += '<div class="sep-box mt"><h3>Como funciona a separação</h3><p>Este painel é só seu — você entra com o seu PIN e vê empresas, contratos e o financeiro da Worklab. Cada cliente entra sozinho no CRM dele com o e-mail do cadastro e o código de acesso que você define em Empresas → “Acesso do cliente”, e só vê os leads e o funil dele. Você também entra no CRM de qualquer cliente pelo botão “Abrir CRM”.</p></div>';
+    viewEl.innerHTML = html;
+    $all('[data-open-crm]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () { toast('Para abrir o CRM desta empresa, use o acesso do cliente com o e-mail e o código definidos.'); });
+    });
+  }
+  function companyCard(c) {
+    var initial = String(c.name || '?').trim().charAt(0).toUpperCase();
+    var metaBadge = c.meta_label === 'Meta pronta para receber'
+      ? '<span class="badge badge-green">' + esc(c.meta_label) + '</span>'
+      : '<span class="badge badge-grey">' + esc(c.meta_label || 'Meta por ligar') + '</span>';
+    var accessBadge = c.access_active
+      ? '<span class="badge badge-green">Acesso ativo</span>'
+      : '<span class="badge badge-grey">' + esc(c.access_label || 'Acesso por definir') + '</span>';
+    var statusBadge = c.status === 'active'
+      ? '<span class="badge badge-green">Ativa</span>'
+      : '<span class="badge">' + esc(statusLabel(c.status)) + '</span>';
+    return '<div class="card company-card"><div class="company-head">' +
+      '<span class="avatar">' + esc(initial) + '</span>' +
+      '<div><strong>' + esc(c.name) + '</strong><br><span class="small muted">' +
+      esc(c.contact_name ? c.contact_name + ' · ' : '') + esc(c.email || '') + '</span></div></div>' +
+      '<p>' + metaBadge + ' ' + accessBadge + ' ' + statusBadge + '</p>' +
+      '<div class="company-stats"><span><strong>' + num(c.leads_count) + '</strong><br><span class="small muted">Leads</span></span>' +
+      '<span><strong>' + money(c.open_value_cents != null ? c.open_value_cents / 100 : null) + '</strong><br><span class="small muted">Em aberto</span></span>' +
+      '<span><strong>' + money(c.won_value_cents != null ? c.won_value_cents / 100 : null) + '</strong><br><span class="small muted">Ganhos</span></span></div>' +
+      '<button class="btn btn-gold btn-sm" data-open-crm="' + esc(c.id) + '">Abrir CRM</button></div>';
   }
   function renderKeyList(items, emptyMsg) {
     if (!items) return emptyState('Sem dados', emptyMsg);
@@ -286,12 +342,14 @@
   }
   function companiesTable(list) {
     if (!list.length) return emptyState('Ainda não há empresas', 'Cria a primeira empresa no formulário acima. Nenhum dado de demonstração é mostrado aqui.');
-    return '<div class="table-wrap"><table><thead><tr><th>Empresa</th><th>Contacto</th><th>Segmento</th><th>Estado</th><th>Ações</th></tr></thead><tbody>' +
+    return '<div class="table-wrap"><table><thead><tr><th>Empresa</th><th>Contato</th><th>Meta</th><th>Acesso</th><th>Estado</th><th>Leads</th><th>Ações</th></tr></thead><tbody>' +
       list.map(function (c) {
         return '<tr><td><strong>' + esc(c.name) + '</strong><br><span class="small muted">' + esc(c.id || '') + '</span></td>' +
-          '<td>' + esc(c.email || '—') + '<br><span class="small muted">' + esc(c.phone || '') + '</span></td>' +
-          '<td>' + esc(c.segment || '—') + '</td>' +
-          '<td>' + (c.active === false ? '<span class="badge badge-red">Inativa</span>' : '<span class="badge badge-green">Ativa</span>') + '</td>' +
+          '<td>' + esc(c.contact_name || '—') + '<br><span class="small muted">' + esc(c.email || '') + '</span></td>' +
+          '<td>' + esc(c.meta_label || 'Meta por ligar') + '</td>' +
+          '<td>' + esc(c.access_label || 'Acesso por definir') + '</td>' +
+          '<td>' + (c.status === 'active' ? '<span class="badge badge-green">Ativa</span>' : '<span class="badge">' + esc(statusLabel(c.status)) + '</span>') + '</td>' +
+          '<td>' + num(c.leads_count) + '</td>' +
           '<td><div class="actions">' +
           '<button class="btn btn-sm" data-act="access" data-id="' + esc(c.id) + '">Acesso do cliente</button>' +
           '<button class="btn btn-sm btn-outline" data-act="edit" data-id="' + esc(c.id) + '">Editar</button>' +
