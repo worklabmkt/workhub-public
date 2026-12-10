@@ -144,8 +144,11 @@ async function insertLeadDeduped(companyId, lead) {
     phone: cleanPhone(lead.phone) || lead.phone || '',
     email: emailNorm || lead.email || '',
     company_name: lead.company_name || lead.company || '',
-    stage: 'novo',
+    stage: STAGES.includes(lead.stage) ? lead.stage : 'novo',
     source: lead.source || 'meta_ads',
+    value_cents: leadValueCents(lead),
+    assigned_to: lead.assigned_to || null,
+    created_at: lead.created_at || undefined,
     meta_lead_id: lead.meta_lead_id || null,
     meta_campaign_id: lead.meta_campaign_id || lead.campaign_id || null,
     meta_campaign_name: lead.meta_campaign_name || lead.campaign_name || null,
@@ -164,7 +167,6 @@ function publicCompany(c) {
   const { ...rest } = c;
   return rest;
 }
-function publicLead(l) { return l; }
 
 // Etiqueta do estado da ligação Meta, como no WorkHub do Muse (pt-BR).
 function metaLabel(cfg) {
@@ -187,10 +189,10 @@ async function ownerCompanySummaries(companies, allLeads) {
       status: c.status || 'active',
       status_reason: c.status_reason || null, status_reason_at: c.status_reason_at || null,
       leads_count: leads.filter((l) => l.company_id === c.id).length,
-      // A versão pública não guarda valor por lead: em aberto/ganhos são
-      // R$ 0,00 até existir um campo de valor no lead. Nunca inventar.
-      open_value_cents: 0,
-      won_value_cents: 0,
+      // Valores reais por lead (value_cents): em aberto = etapas abertas,
+      // ganhos = vendas realizadas.
+      open_value_cents: leads.filter((l) => l.company_id === c.id && !['venda_realizada', 'perdido'].includes(l.stage || 'novo')).reduce((t, l) => t + (Number(l.value_cents) || 0), 0),
+      won_value_cents: leads.filter((l) => l.company_id === c.id && l.stage === 'venda_realizada').reduce((t, l) => t + (Number(l.value_cents) || 0), 0),
       meta_status: cfg ? (cfg.status || 'connected') : null,
       meta_label: metaLabel(cfg),
       access_active: Boolean(access && access.active),
@@ -218,6 +220,18 @@ function auditDetail(a) {
 function toCents(amount) {
   const n = Number(String(amount == null ? '' : amount).replace(',', '.'));
   return Number.isFinite(n) ? Math.round(n * 100) : NaN;
+}
+// Valor do lead: body.value (R$) ou body.value_cents. Nunca inventa: sem valor -> 0.
+function leadValueCents(body) {
+  if (body == null) return 0;
+  if (body.value_cents !== undefined && body.value_cents !== null && body.value_cents !== '') return Math.max(0, Math.round(Number(body.value_cents)) || 0);
+  if (body.value !== undefined && body.value !== null && body.value !== '') { const c = toCents(body.value); return Number.isFinite(c) ? Math.max(0, c) : 0; }
+  return 0;
+}
+function publicLead(l) {
+  if (!l) return null;
+  const cents = Number(l.value_cents) || 0;
+  return { ...l, value_cents: cents, value: cents / 100 };
 }
 function mapContractStatus(s) {
   const v = String(s || '').trim().toLowerCase();
@@ -310,24 +324,56 @@ async function seedDemoCompanies() {
   };
   const demoStages = ['novo', 'novo', 'em_atendimento', 'qualificado', 'proposta_enviada', 'em_negociacao', 'venda_realizada', 'perdido', 'em_atendimento'];
 
-  // 1) Horizonte Imóveis — Demo
+  // 1) Horizonte Imóveis — Demo (dados exatos do WorkHub do Muse, empresa id 3:
+  // 9 leads, valores por lead, equipa Mariana Costa / Rafael Almeida,
+  // 7 follow-ups, campanha "Captação de Leads — Residencial Aurora").
   if (await db.findOne('companies', { email: 'demo@worklab.com.br' })) { existing.push('Horizonte Imóveis — Demo'); } else {
-  const imoveis = await makeCompany('Horizonte Imóveis — Demo', 'Demo Imóveis', 'demo@worklab.com.br', 'demo1234');
-  for (let i = 0; i < 9; i++) {
-    await makeLead(imoveis.id, {
-      name: demoNames.imoveis[i], phone: `1198000000${i}`, email: `lead${i + 1}@exemplo.com`,
-      stage: demoStages[i], source: i < 5 ? 'meta_ads' : 'manual',
-      campaign: 'Captação Imóveis — Demo', notes: 'Lead de demonstração.',
-    });
+  const imoveis = await makeCompany('Horizonte Imóveis — Demo', 'Cliente Demo', 'demo@worklab.com.br', 'demo1234');
+  // created_at fixo em dez/2026 para as datas do Muse (09/12, 08/12, ...).
+  const imoveisLeads = [
+    { name: 'Ana Beatriz Santos', value_cents: 42000000, stage: 'novo', source: 'meta_ads', assigned_to: 'Mariana Costa', created_at: '2026-12-09T08:15:00.000Z' },
+    { name: 'Carlos Eduardo Lima', value_cents: 38500000, stage: 'novo', source: 'meta_ads', assigned_to: 'Rafael Almeida', created_at: '2026-12-08T09:20:00.000Z' },
+    { name: 'Fernanda Oliveira', value_cents: 42000000, stage: 'em_atendimento', source: 'meta_ads', assigned_to: 'Mariana Costa', created_at: '2026-12-07T09:10:00.000Z' },
+    { name: 'Juliana Castro', value_cents: 51200000, stage: 'proposta_enviada', source: 'meta_ads', assigned_to: 'Mariana Costa', created_at: '2026-12-05T09:09:00.000Z' },
+    { name: 'Marcos Vinícius Rocha', value_cents: 42000000, stage: 'em_negociacao', source: 'meta_ads', assigned_to: 'Rafael Almeida', created_at: '2026-12-04T09:05:00.000Z' },
+    { name: 'Roberto Almeida', value_cents: 38500000, stage: 'venda_realizada', source: 'meta_ads', assigned_to: 'Mariana Costa', created_at: '2026-12-01T09:09:00.000Z' },
+    { name: 'Camila Duarte', value_cents: 35000000, stage: 'perdido', source: 'meta_ads', assigned_to: 'Rafael Almeida', created_at: '2026-11-30T09:09:00.000Z' },
+    { name: 'Patrícia Mendes', value_cents: 46800000, stage: 'qualificado', source: 'indicacao', assigned_to: 'Mariana Costa', created_at: '2026-12-06T10:30:00.000Z' },
+    { name: 'Bruno Ferreira', value_cents: 0, stage: 'em_atendimento', source: 'whatsapp', assigned_to: 'Rafael Almeida', created_at: '2026-12-08T11:00:00.000Z' },
+  ];
+  const imoveisLeadRows = [];
+  for (let i = 0; i < imoveisLeads.length; i++) {
+    const d = imoveisLeads[i];
+    imoveisLeadRows.push(await makeLead(imoveis.id, {
+      name: d.name, phone: `1198000000${i}`, email: `lead${i + 1}@exemplo.com`,
+      stage: d.stage, source: d.source, value_cents: d.value_cents,
+      assigned_to: d.assigned_to, created_at: d.created_at,
+      campaign: d.source === 'meta_ads' ? 'Captação de Leads — Residencial Aurora' : null, notes: 'Lead de demonstração.',
+    }));
   }
-  await db.insert('meta_campaigns', { company_id: imoveis.id, name: 'Captação Imóveis — Demo', spend: 250, impressions: 12000, clicks: 320, leads_count: 5, start_date: '2026-12-01', end_date: '2026-12-31' });
-  for (let i = 0; i < 6; i++) {
-    const leads = await db.list('leads', { company_id: imoveis.id });
-    await db.insert('followups', { company_id: imoveis.id, lead_id: leads[i % leads.length].id, title: `Retornar contato — ${demoNames.imoveis[i]}`, due_at: new Date(Date.now() + (i + 1) * 86400000).toISOString(), done: false });
+  const leadByName = (n) => imoveisLeadRows.find((l) => l.name === n);
+  await db.insert('meta_configs', { company_id: imoveis.id, ad_account_id: null, page_name: 'Horizonte Imóveis', page_id: null, form_name: 'Residencial Aurora — Quero saber mais', form_id: null, field_mapping: {}, status: 'pronta', last_sync_at: null }).catch(() => null);
+  await db.insert('meta_campaigns', { company_id: imoveis.id, name: 'Captação de Leads — Residencial Aurora', spend: 845.5, impressions: 48230, clicks: 1936, leads_count: 7, start_date: '2026-11-10', end_date: '2026-12-10' });
+  // Follow-ups do Muse: 5 pendentes (3 em atraso + 2 para hoje, relativos à
+  // data da criação) e 2 concluídos. O título de teste "envvvvv" do Muse foi
+  // corrigido para um título real de acompanhamento.
+  const at = (daysOffset, hh, mm) => { const d = new Date(); d.setDate(d.getDate() + daysOffset); d.setHours(hh, mm, 0, 0); return d.toISOString(); };
+  const imoveisFollowups = [
+    { title: 'Ligar para confirmar o interesse e agendar a visita', lead: 'Fernanda Oliveira', due_at: at(-2, 10, 0), done: false },
+    { title: 'Enviar mensagem de boas-vindas e apresentar o empreendimento', lead: 'Ana Beatriz Santos', due_at: at(-1, 14, 9), done: false },
+    { title: 'Enviar a proposta com as condições de pagamento', lead: 'Marcos Vinícius Rocha', due_at: at(-1, 16, 9), done: false },
+    { title: 'Enviar mensagem de acompanhamento no WhatsApp', lead: 'Bruno Ferreira', due_at: at(0, 12, 0), done: false },
+    { title: 'Visita ao apartamento decorado', lead: 'Juliana Castro', due_at: at(0, 13, 9), done: false },
+    { title: 'Primeiro contacto com o lead', lead: 'Carlos Eduardo Lima', due_at: at(-3, 10, 0), done: true },
+    { title: 'Enviar catálogo de imóveis', lead: 'Patrícia Mendes', due_at: at(-2, 15, 0), done: true },
+  ];
+  for (const f of imoveisFollowups) {
+    const l = leadByName(f.lead);
+    await db.insert('followups', { company_id: imoveis.id, lead_id: l ? l.id : null, title: f.title, due_at: f.due_at, done: f.done });
   }
-  await db.insert('team_members', { company_id: imoveis.id, name: 'Ana Corretora (demo)', role: 'Corretora', email: 'ana@exemplo.com' });
-  await db.insert('team_members', { company_id: imoveis.id, name: 'Bruno Vendas (demo)', role: 'Vendas', email: 'bruno@exemplo.com' });
-  const conv = await db.insert('whatsapp_conversations', { company_id: imoveis.id, contact_name: demoNames.imoveis[0], phone: '11980000000' });
+  await db.insert('team_members', { company_id: imoveis.id, name: 'Mariana Costa', role: 'Corretora', email: 'mariana@exemplo.com' });
+  await db.insert('team_members', { company_id: imoveis.id, name: 'Rafael Almeida', role: 'Corretor', email: 'rafael@exemplo.com' });
+  const conv = await db.insert('whatsapp_conversations', { company_id: imoveis.id, contact_name: imoveisLeads[0].name, phone: '11980000000' });
   await db.insert('whatsapp_messages', { conversation_id: conv.id, direction: 'in', body: 'Olá! Vi o anúncio e quero saber mais sobre os imóveis. (mensagem de demonstração)' });
   await db.insert('whatsapp_messages', { conversation_id: conv.id, direction: 'out', body: 'Olá! Claro, vou te enviar as opções disponíveis. (resposta de demonstração)' });
   created.push('Horizonte Imóveis — Demo');
@@ -451,6 +497,8 @@ async function handleRequest(req, res) {
       meta_campaign_id: body.campaign_id || null,
       meta_campaign_name: body.campaign_name || null,
       source: 'meta_ads',
+      value_cents: leadValueCents(body),
+      assigned_to: body.assigned_to || null,
       custom_fields: Object.fromEntries(Object.entries(fields).filter(([k]) => !['full_name', 'name', 'phone_number', 'phone', 'email', 'company_name', 'company'].includes(k))),
     };
     if (!leadData.name && !leadData.phone && !leadData.email) {
@@ -528,11 +576,8 @@ async function handleRequest(req, res) {
       const overdueReceivables = openReceivables.filter((f) => f.due_date && f.due_date < today);
       const overdueReceivablesCents = overdueReceivables.reduce((s, f) => s + (Number(f.amount_cents) || 0), 0);
       const won = leads.filter((l) => l.stage === 'venda_realizada').length;
-      // Os leads da versão pública não têm valor de venda registado — nunca
-      // inventar: os valores em aberto/ganhos são R$ 0,00 até existir um
-      // campo de valor no lead (ver relatório final).
-      const wonValueCents = 0;
-      const openValueCents = 0;
+      const wonValueCents = leads.filter((l) => l.stage === 'venda_realizada').reduce((t, l) => t + (Number(l.value_cents) || 0), 0);
+      const openValueCents = leads.filter((l) => !['venda_realizada', 'perdido'].includes(l.stage || 'novo')).reduce((t, l) => t + (Number(l.value_cents) || 0), 0);
       const summaries = await ownerCompanySummaries(companies, leads);
       const auditRows = await db.list('audit_log');
       return sendJson(res, 200, {
@@ -552,8 +597,6 @@ async function handleRequest(req, res) {
         open_receivables_count: openReceivables.length,
         overdue_receivables_count: overdueReceivables.length,
         overdue_receivables_cents: overdueReceivablesCents,
-        // Os leads não têm valor de venda registado — nunca inventar:
-        // vendas ganhas em valor é R$ 0,00 até haver valores registados.
         won_sales_value_cents: wonValueCents,
         open_value_cents: openValueCents,
         leads_by_company: summaries.map((c) => ({ name: c.name, count: c.leads_count })),
@@ -811,18 +854,66 @@ async function handleRequest(req, res) {
     if (body.company_id && !checkCompanyScope(session, body.company_id)) return sendError(res, 403, 'Não pode aceder a dados de outra empresa.');
     const q = url.searchParams;
 
-    // GET /api/crm/dashboard
+    // GET /api/crm/dashboard — como no WorkHub do Muse (Dashboard.tsx):
+    // 4 KPIs, leads do Meta, follow-ups, equipa, financeiro de vendas,
+    // funil por etapa, precisa de atenção e leads por origem.
     if (method === 'GET' && pathname === '/api/crm/dashboard') {
       const leads = await db.list('leads', { company_id: companyId });
       const followups = await db.list('followups', { company_id: companyId });
-      const countsByStage = STAGES.reduce((o, s) => ({ ...o, [s]: leads.filter((l) => l.stage === s).length }), {});
-      const now = new Date().toISOString();
+      const team = await db.list('team_members', { company_id: companyId });
+      const countsByStage = STAGES.reduce((o, st) => ({ ...o, [st]: leads.filter((l) => l.stage === st).length }), {});
+      const val = (l) => Number(l.value_cents) || 0;
+      const isOpen = (l) => !['venda_realizada', 'perdido'].includes(l.stage || 'novo');
+      const openLeads = leads.filter(isOpen);
+      const wonLeads = leads.filter((l) => l.stage === 'venda_realizada');
+      const lostLeads = leads.filter((l) => l.stage === 'perdido');
+      const openValueCents = openLeads.reduce((t, l) => t + val(l), 0);
+      const wonValueCents = wonLeads.reduce((t, l) => t + val(l), 0);
+      const lostValueCents = lostLeads.reduce((t, l) => t + val(l), 0);
+      const closed = wonLeads.length + lostLeads.length;
+      const conversion = closed ? Math.round((wonLeads.length / closed) * 100) : null;
+      const now = new Date();
+      const todayStr = now.toISOString().slice(0, 10);
+      const isOverdue = (f) => !f.done && f.due_at && new Date(f.due_at) < now;
+      const isToday = (f) => !f.done && f.due_at && String(f.due_at).slice(0, 10) === todayStr;
+      const overdue = followups.filter(isOverdue);
+      const dueToday = followups.filter(isToday);
+      const leadById = Object.fromEntries(leads.map((l) => [l.id, l]));
+      const withLead = (f) => ({ ...f, lead_name: (leadById[f.lead_id] && leadById[f.lead_id].name) || f.lead_name || '', lead_stage: (leadById[f.lead_id] && leadById[f.lead_id].stage) || null });
+      const pendingFu = followups.filter((f) => !f.done).sort((a, b) => String(a.due_at || '').localeCompare(String(b.due_at || '')));
+      const metaLeads = leads.filter((l) => l.source === 'meta_ads').sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+      const teamStats = team.map((m) => {
+        const mine = leads.filter((l) => l.assigned_to === m.name);
+        return { ...m, leads_count: mine.length, open_count: mine.filter(isOpen).length, won_count: mine.filter((l) => l.stage === 'venda_realizada').length };
+      });
+      // Vendas ganhas por mês (últimos 6 meses) — mês da venda = created_at do lead ganho.
+      const months = [];
+      for (let i = 5; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); months.push({ key: d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'), label: d.toLocaleDateString('pt-BR', { month: 'short' }).replace('.', ''), value_cents: 0 }); }
+      for (const l of wonLeads) { const k = String(l.created_at || '').slice(0, 7); const m = months.find((x) => x.key === k); if (m) m.value_cents += val(l); }
+      const funnelByStage = STAGES.map((st) => {
+        const rows = leads.filter((l) => l.stage === st);
+        return { stage: st, count: rows.length, pct: leads.length ? Math.round((rows.length / leads.length) * 100) : 0, value_cents: rows.reduce((t, l) => t + val(l), 0) };
+      });
+      const bySource = {};
+      for (const l of leads) bySource[l.source || 'manual'] = (bySource[l.source || 'manual'] || 0) + 1;
       return sendJson(res, 200, {
         ok: true, company: publicCompany(session.company),
         counts_by_stage: countsByStage, total_leads: leads.length,
-        recent_leads: leads.slice(0, 10),
-        followups_due: followups.filter((f) => !f.done && (!f.due_at || f.due_at <= now)).slice(0, 10),
+        open_leads: openLeads.length, open_value_cents: openValueCents,
+        won_leads: wonLeads.length, won_value_cents: wonValueCents,
+        lost_leads: lostLeads.length, lost_value_cents: lostValueCents,
+        conversion_pct: conversion,
+        followups_overdue: overdue.length, followups_today: dueToday.length,
         followups_open: followups.filter((f) => !f.done).length,
+        recent_leads: leads.slice(0, 10).map(publicLead),
+        meta_leads: metaLeads.slice(0, 7).map(publicLead),
+        meta_new_count: metaLeads.filter((l) => l.stage === 'novo').length,
+        followups_due: pendingFu.slice(0, 7).map(withLead),
+        followups_attention: [...overdue.map(withLead), ...dueToday.filter((f) => !overdue.includes(f)).map(withLead)].sort((a, b) => String(a.due_at || '').localeCompare(String(b.due_at || ''))).slice(0, 5),
+        team: teamStats,
+        finance_months: months,
+        funnel_by_stage: funnelByStage,
+        leads_by_source: Object.entries(bySource).map(([source, count]) => ({ source, count })),
       });
     }
 
@@ -845,7 +936,7 @@ async function handleRequest(req, res) {
         let leads = await db.list('leads', { company_id: companyId });
         if (q.get('stage')) leads = leads.filter((l) => l.stage === q.get('stage'));
         if (q.get('source')) leads = leads.filter((l) => l.source === q.get('source'));
-        return sendJson(res, 200, { ok: true, leads });
+        return sendJson(res, 200, { ok: true, leads: leads.map(publicLead) });
       }
       if (method === 'POST') {
         if (!body.name && !body.phone && !body.email) return sendError(res, 400, 'Informe ao menos nome, telefone ou email.');
@@ -854,12 +945,13 @@ async function handleRequest(req, res) {
           company_id: companyId, name: body.name || '', phone: cleanPhone(body.phone) || body.phone || '',
           email: String(body.email || '').trim().toLowerCase(), company_name: body.company_name || body.company || '',
           stage: body.stage || 'novo', source: body.source || 'manual',
+          value_cents: leadValueCents(body), assigned_to: body.assigned_to || null,
           meta_lead_id: body.meta_lead_id || null, meta_campaign_id: body.meta_campaign_id || null,
           meta_campaign_name: body.meta_campaign_name || null, campaign: body.campaign || null,
           adset: body.adset || null, ad: body.ad || null, lead_date: body.lead_date || null,
           notes: body.notes || '', custom_fields: body.custom_fields || {},
         });
-        return sendJson(res, 201, { ok: true, lead });
+        return sendJson(res, 201, { ok: true, lead: publicLead(lead) });
       }
     }
     if (parts.length >= 4 && parts[2] === 'leads' && parts[3]) {
@@ -871,16 +963,17 @@ async function handleRequest(req, res) {
         const updated = await db.update('leads', leadId, { stage: body.stage });
         return sendJson(res, 200, { ok: true, lead: updated });
       }
-      if (method === 'GET' && parts.length === 4) return sendJson(res, 200, { ok: true, lead });
+      if (method === 'GET' && parts.length === 4) return sendJson(res, 200, { ok: true, lead: publicLead(lead) });
       if (method === 'PUT' && parts.length === 4) {
         const patch = {};
-        for (const f of ['name', 'phone', 'email', 'company_name', 'stage', 'source', 'campaign', 'adset', 'ad', 'lead_date', 'notes', 'custom_fields', 'meta_lead_id', 'meta_campaign_id', 'meta_campaign_name']) {
+        for (const f of ['name', 'phone', 'email', 'company_name', 'stage', 'source', 'campaign', 'adset', 'ad', 'lead_date', 'notes', 'custom_fields', 'meta_lead_id', 'meta_campaign_id', 'meta_campaign_name', 'assigned_to']) {
           if (body[f] !== undefined) patch[f] = body[f];
         }
+        if (body.value !== undefined || body.value_cents !== undefined) patch.value_cents = leadValueCents(body);
         if (patch.stage && !STAGES.includes(patch.stage)) return sendError(res, 400, 'stage inválido.');
         if (patch.phone) patch.phone = cleanPhone(patch.phone);
         const updated = await db.update('leads', leadId, patch);
-        return sendJson(res, 200, { ok: true, lead: updated });
+        return sendJson(res, 200, { ok: true, lead: publicLead(updated) });
       }
       if (method === 'DELETE' && parts.length === 4) {
         await db.remove('leads', leadId);
@@ -1031,8 +1124,8 @@ async function handleRequest(req, res) {
         cost_per_lead: leadsCount > 0 && hasSpend ? spend / leadsCount : null,
         contacted,
         won_sales: won,
-        won_sales_value_cents: null, // leads não têm valor de venda registado — nunca inventar
-        roas: null, // sem valor de vendas e sem receita, o ROAS não pode ser calculado
+        won_sales_value_cents: leads.filter((l) => l.stage === 'venda_realizada').reduce((t, l) => t + (Number(l.value_cents) || 0), 0),
+        roas: (hasSpend && leads.some((l) => l.stage === 'venda_realizada')) ? (leads.filter((l) => l.stage === 'venda_realizada').reduce((t, l) => t + (Number(l.value_cents) || 0), 0) / 100) / spend : null,
       });
     }
 
