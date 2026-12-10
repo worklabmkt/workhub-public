@@ -418,12 +418,19 @@ async function fetchMetaInsights(companyId, cfg, opts) {
   }
   const tok = await ensureFreshMetaToken(companyId);
   const accountId = cfg && normalizeAdAccountId(cfg.ad_account_id);
+  // Campanha escolhida (se houver): o relatório mostra só esta campanha.
+  // Sem campanha escolhida (ligações antigas), mostra todas, como antes.
+  const selectedCampaignId = cfg && cfg.campaign_id ? String(cfg.campaign_id) : null;
+  const selectedCampaignName = cfg && cfg.campaign_name ? String(cfg.campaign_name) : null;
   // Sem token ou sem conta de anúncios: devolve os dados guardados
-  // manualmente (meta_campaigns) e diz que não é ao vivo.
+  // na última sincronização ao vivo (meta_campaigns) e diz que não é ao vivo.
   if (!tok || !accountId) {
-    const stored = await db.list('meta_campaigns', { company_id: companyId });
+    const allStored = await db.list('meta_campaigns', { company_id: companyId });
+    const stored = selectedCampaignId
+      ? allStored.filter((c) => String(c.meta_campaign_id || c.id) === selectedCampaignId)
+      : allStored;
     const leads = await db.list('leads', { company_id: companyId });
-    const metaLeads = leads.filter((l) => l.source === 'meta_ads');
+    const metaLeads = leads.filter((l) => l.source === 'meta_ads' && (!selectedCampaignId || String(l.meta_campaign_id || '') === selectedCampaignId));
     const spend = stored.reduce((t, c) => t + (Number(c.spend) || 0), 0);
     const impressions = stored.reduce((t, c) => t + (Number(c.impressions) || 0), 0);
     const clicks = stored.reduce((t, c) => t + (Number(c.clicks) || 0), 0);
@@ -431,8 +438,9 @@ async function fetchMetaInsights(companyId, cfg, opts) {
     const storedLeads = stored.reduce((t, c) => t + (Number(c.leads_count) || 0), 0);
     const totalLeads = Math.max(metaLeads.length, storedLeads);
     const data = {
-      source: 'manual', live: false, cached: false,
+      source: 'stored', live: false, cached: false,
       fetched_at: new Date().toISOString(),
+      selected_campaign: selectedCampaignId ? { id: selectedCampaignId, name: selectedCampaignName } : null,
       account: {
         spend, impressions, reach, clicks,
         ctr: impressions > 0 ? (clicks / impressions) * 100 : null,
@@ -454,16 +462,28 @@ async function fetchMetaInsights(companyId, cfg, opts) {
     return { ...data, cached: false };
   }
   const fields = 'spend,impressions,reach,clicks,ctr,cpm,actions';
-  const accountData = await graphGet('/act_' + accountId + '/insights', tok.access_token, { fields, date_preset: 'last_30d', level: 'account' });
-  const campData = await graphGet('/act_' + accountId + '/insights', tok.access_token, { fields: 'campaign_id,campaign_name,' + fields, date_preset: 'last_30d', level: 'campaign', limit: 50 });
-  const acc = (accountData.data && accountData.data[0]) || {};
+  // Com campanha escolhida: lê só os insights dessa campanha
+  // (/{campaign_id}/insights), e não os da conta toda.
+  let acc = {}, campRows = [], campaignMeta = null;
+  if (selectedCampaignId) {
+    const campInsights = await graphGet('/' + selectedCampaignId + '/insights', tok.access_token, { fields, date_preset: 'last_30d' });
+    acc = (campInsights.data && campInsights.data[0]) || {};
+    try { campaignMeta = await graphGet('/' + selectedCampaignId, tok.access_token, { fields: 'id,name,status,effective_status' }); } catch { campaignMeta = null; }
+    campRows = [{ campaign_id: selectedCampaignId, campaign_name: (campaignMeta && campaignMeta.name) || selectedCampaignName || 'Sem nome', ...acc }];
+  } else {
+    const accountData = await graphGet('/act_' + accountId + '/insights', tok.access_token, { fields, date_preset: 'last_30d', level: 'account' });
+    const campData = await graphGet('/act_' + accountId + '/insights', tok.access_token, { fields: 'campaign_id,campaign_name,' + fields, date_preset: 'last_30d', level: 'campaign', limit: 50 });
+    acc = (accountData.data && accountData.data[0]) || {};
+    campRows = campData.data || [];
+  }
   const leads = await db.list('leads', { company_id: companyId });
-  const metaLeads = leads.filter((l) => l.source === 'meta_ads');
+  const metaLeads = leads.filter((l) => l.source === 'meta_ads' && (!selectedCampaignId || String(l.meta_campaign_id || '') === selectedCampaignId));
   const campaigns = [];
-  for (const row of (campData.data || [])) {
-    const campLeads = leadActionsValue(row.actions);
+  for (const row of campRows) {
+    const campLeads = leadActionsValue(row.actions) || (selectedCampaignId ? metaLeads.length : 0);
     const camp = {
-      id: row.campaign_id || null, name: row.campaign_name || 'Sem nome', status: null,
+      id: row.campaign_id || null, name: row.campaign_name || 'Sem nome',
+      status: (campaignMeta && (campaignMeta.effective_status || campaignMeta.status)) || null,
       spend: Number(row.spend) || 0, impressions: Number(row.impressions) || 0,
       reach: Number(row.reach) || 0, clicks: Number(row.clicks) || 0,
       leads: campLeads,
@@ -480,28 +500,31 @@ async function fetchMetaInsights(companyId, cfg, opts) {
     if (existing) {
       await db.update('meta_campaigns', existing.id, {
         spend: camp.spend, impressions: camp.impressions, reach: camp.reach,
-        clicks: camp.clicks, leads_count: camp.leads, updated_at: new Date().toISOString(),
+        clicks: camp.clicks, leads_count: camp.leads, status: camp.status,
+        updated_at: new Date().toISOString(),
       });
     } else {
       await db.insert('meta_campaigns', {
         company_id: companyId, name: camp.name, meta_campaign_id: camp.id,
         spend: camp.spend, impressions: camp.impressions, reach: camp.reach,
-        clicks: camp.clicks, leads_count: camp.leads, status: null,
+        clicks: camp.clicks, leads_count: camp.leads, status: camp.status,
       });
     }
   }
   const spend = Number(acc.spend) || 0;
   const impressions = Number(acc.impressions) || 0;
   const clicks = Number(acc.clicks) || 0;
+  const totalCampaignLeads = leadActionsValue(acc.actions) || metaLeads.length;
   const data = {
     source: 'meta', live: true, cached: false,
     fetched_at: new Date().toISOString(),
+    selected_campaign: selectedCampaignId ? { id: selectedCampaignId, name: selectedCampaignName || (campaigns[0] && campaigns[0].name) || null } : null,
     account: {
       spend, impressions, reach: Number(acc.reach) || 0, clicks,
       ctr: acc.ctr != null ? Number(acc.ctr) : (impressions > 0 ? (clicks / impressions) * 100 : null),
       cpm: acc.cpm != null ? Number(acc.cpm) : null,
-      leads: leadActionsValue(acc.actions) || metaLeads.length,
-      cost_per_lead: metaLeads.length > 0 && spend > 0 ? spend / metaLeads.length : null,
+      leads: totalCampaignLeads,
+      cost_per_lead: totalCampaignLeads > 0 && spend > 0 ? spend / totalCampaignLeads : null,
     },
     campaigns,
   };
@@ -538,6 +561,9 @@ async function syncMetaFormLeads(companyId, cfg, tok) {
   } catch { /* o nome da campanha é opcional */ }
   let imported = 0, duplicates = 0, invalid = 0;
   for (const row of (data.data || [])) {
+    // Com campanha escolhida, só importam os leads dessa campanha:
+    // o formulário é partilhado por várias campanhas.
+    if (cfg.campaign_id && row.campaign_id && String(row.campaign_id) !== String(cfg.campaign_id)) continue;
     const mapped = mapMetaLeadFields(row.field_data, {
       meta_lead_id: row.id || null,
       meta_campaign_id: row.campaign_id || null,
@@ -947,11 +973,15 @@ async function handleRequest(req, res) {
             try { pageToken = decryptMetaToken(pt.access_token_encrypted); } catch { continue; }
             const lead = await graphGet('/' + change.value.leadgen_id, pageToken, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id' });
             const cfg = await db.findOne('meta_configs', { company_id: pt.company_id }).catch(() => null);
+            // Com campanha escolhida, ignora leads de outras campanhas
+            // que usam o mesmo formulário.
+            const leadCampaignId = lead.campaign_id || change.value.campaign_id || null;
+            if (cfg && cfg.campaign_id && leadCampaignId && String(leadCampaignId) !== String(cfg.campaign_id)) continue;
             const mapped = mapMetaLeadFields(lead.field_data, {
               meta_lead_id: lead.id || change.value.leadgen_id,
-              meta_campaign_id: lead.campaign_id || change.value.campaign_id || null,
-              meta_campaign_name: cfg ? cfg.meta_campaign_name || cfg.form_name || null : null,
-              campaign: cfg ? cfg.meta_campaign_name || null : null,
+              meta_campaign_id: leadCampaignId,
+              meta_campaign_name: cfg ? (cfg.campaign_name || cfg.form_name || null) : null,
+              campaign: cfg ? (cfg.campaign_name || null) : null,
               adset: lead.adset_id || change.value.adset_id || null,
               ad: lead.ad_id || change.value.ad_id || null,
               lead_date: lead.created_time || null, source: 'meta_ads',
@@ -1487,7 +1517,8 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, { ok: true });
     }
 
-    // Meta: config
+    // Meta: config (só leitura — a ligação é feita pelo Facebook/OAuth.
+    // A ligação manual foi removida a pedido do João: só OAuth.)
     if (pathname === '/api/crm/meta') {
       if (method === 'GET') {
         const cfg = await db.findOne('meta_configs', { company_id: companyId });
@@ -1503,30 +1534,11 @@ async function handleRequest(req, res) {
           },
         });
       }
-      if (method === 'PUT') {
-        const cfg = await db.upsert('meta_configs', 'company_id', {
-          company_id: companyId,
-          ad_account_id: body.ad_account_id ?? null, page_name: body.page_name ?? null,
-          page_id: body.page_id ?? null, form_name: body.form_name ?? null, form_id: body.form_id ?? null,
-          field_mapping: body.field_mapping || {}, status: body.status || 'connected',
-          last_sync_at: body.last_sync_at ?? null,
-        });
-        return sendJson(res, 200, { ok: true, meta: cfg });
-      }
     }
-    // Meta: campanhas
+    // Meta: campanhas (só leitura — são as campanhas sincronizadas do Meta,
+    // usadas no filtro de Relatórios. O registo manual foi removido.)
     if (pathname === '/api/crm/meta/campaigns') {
       if (method === 'GET') return sendJson(res, 200, { ok: true, campaigns: await db.list('meta_campaigns', { company_id: companyId }) });
-      if (method === 'POST') {
-        if (!body.name) return sendError(res, 400, 'name é obrigatório.');
-        const camp = await db.insert('meta_campaigns', {
-          company_id: companyId, name: body.name,
-          spend: Number(body.spend || 0), impressions: Number(body.impressions || 0),
-          clicks: Number(body.clicks || 0), leads_count: Number(body.leads_count || 0),
-          start_date: body.start_date || null, end_date: body.end_date || null,
-        });
-        return sendJson(res, 201, { ok: true, campaign: camp });
-      }
     }
     // Meta: importação (estilo CSV)
     if (method === 'POST' && pathname === '/api/crm/meta/import') {
@@ -1563,7 +1575,7 @@ async function handleRequest(req, res) {
     // frontend recebe a URL e navega para ela; o `state` liga o callback à
     // empresa, expira em 10 min e só pode ser usado uma vez).
     if (method === 'POST' && pathname === '/api/crm/meta/oauth/start') {
-      if (!metaAppConfigured()) return sendError(res, 503, 'A app do Meta ainda não está configurada pela Worklab (META_APP_ID / META_APP_SECRET). Usa a ligação manual abaixo.');
+      if (!metaAppConfigured()) return sendError(res, 503, 'A app do Meta ainda não está configurada pela Worklab (META_APP_ID / META_APP_SECRET). Fala com a Worklab.');
       const state = crypto.randomBytes(24).toString('hex');
       oauthStates.set(state, { companyId, createdAt: Date.now() });
       const qs = new URLSearchParams({
@@ -1614,6 +1626,29 @@ async function handleRequest(req, res) {
         return metaErrorResponse(res, e, 'Não foi possível ler as contas do Facebook');
       }
     }
+    // GET /api/crm/meta/oauth/campaigns?ad_account_id=... — campanhas da
+    // conta de anúncios, com o estado (ativa, pausada, desativada...).
+    // O cliente escolhe uma: o relatório e a sincronização passam a mostrar
+    // só essa campanha.
+    if (method === 'GET' && pathname === '/api/crm/meta/oauth/campaigns') {
+      const accountId = normalizeAdAccountId(q.get('ad_account_id'));
+      if (!accountId) return sendError(res, 400, 'ad_account_id é obrigatório.');
+      const tok = await ensureFreshMetaToken(companyId);
+      if (!tok) return sendError(res, 401, 'Facebook não ligado. Clica em "Conectar com o Facebook".');
+      try {
+        const data = await graphGet('/act_' + accountId + '/campaigns', tok.access_token, { fields: 'id,name,status,effective_status,objective', limit: 100 });
+        return sendJson(res, 200, {
+          ok: true,
+          campaigns: (data.data || []).map((c) => ({
+            id: c.id, name: c.name,
+            status: c.effective_status || c.status || null,
+            objective: c.objective || null,
+          })),
+        });
+      } catch (e) {
+        return metaErrorResponse(res, e, 'Não foi possível ler as campanhas do Facebook');
+      }
+    }
     // GET /api/crm/meta/oauth/forms?page_id=... — formulários de leads da Página.
     // O Meta exige o TOKEN DA PÁGINA para ler leadgen_forms: com o token do
     // utilizador o Meta devolve o erro 190 ("This method must be called with
@@ -1635,12 +1670,14 @@ async function handleRequest(req, res) {
         return metaErrorResponse(res, e, 'Não foi possível ler os formulários');
       }
     }
-    // POST /api/crm/meta/oauth/select — escolhe conta de anúncios + Página + formulário.
+    // POST /api/crm/meta/oauth/select — escolhe conta de anúncios + campanha
+    // + Página + formulário, por esta ordem.
     if (method === 'POST' && pathname === '/api/crm/meta/oauth/select') {
-      if (!body.ad_account_id || !body.page_id || !body.form_id) return sendError(res, 400, 'Escolhe a conta de anúncios, a Página e o formulário.');
+      if (!body.ad_account_id || !body.campaign_id || !body.page_id || !body.form_id) return sendError(res, 400, 'Escolhe a conta de anúncios, a campanha, a Página e o formulário.');
       const cfg = await db.upsert('meta_configs', 'company_id', {
         company_id: companyId,
         ad_account_id: String(body.ad_account_id),
+        campaign_id: String(body.campaign_id), campaign_name: body.campaign_name || null,
         page_id: String(body.page_id), page_name: body.page_name || null,
         form_id: String(body.form_id), form_name: body.form_name || null,
         status: 'connected', oauth_status: 'connected',
@@ -1657,7 +1694,7 @@ async function handleRequest(req, res) {
           webhookSubscribed = true;
         }
       } catch (e) { console.error('[meta] subscrever Página falhou:', e.message); }
-      await db.audit('client:' + companyId, 'escolher_meta_oauth', companyId, { page_id: body.page_id, form_id: body.form_id });
+      await db.audit('client:' + companyId, 'escolher_meta_oauth', companyId, { ad_account_id: body.ad_account_id, campaign_id: body.campaign_id, page_id: body.page_id, form_id: body.form_id });
       return sendJson(res, 200, { ok: true, meta: cfg, webhook_subscribed: webhookSubscribed });
     }
     // GET /api/crm/meta/insights — relatório da campanha (ao vivo quando há
