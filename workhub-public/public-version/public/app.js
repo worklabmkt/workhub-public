@@ -244,6 +244,7 @@
     'account': renderAccount
   };
   var ownerFinanceTab = 'entries'; // 'entries' | 'contracts'
+  var metaRefreshTimer = null; // auto-refresh do relatório Meta Ads (60 s)
   function route() {
     if (!session.token) { showLogin(); return; }
     var hash = location.hash || defaultHash();
@@ -256,6 +257,7 @@
     var found = null;
     nav.forEach(function (item) { if (item.hash === hash) found = item; });
     if (!found) { location.hash = defaultHash(); return; }
+    if (metaRefreshTimer) { clearInterval(metaRefreshTimer); metaRefreshTimer = null; }
     setActiveNav(found.view);
     closeSidebarMobile();
     var viewEl = $('#view');
@@ -1034,37 +1036,196 @@
   }
 
   /* ---------- Meta Ads ---------- */
+  // Ligação OAuth com o Facebook + relatório da campanha.
+  // Fluxo: "Conectar com o Facebook" -> login/aprovações no Facebook ->
+  // "Conectado" -> escolher conta de anúncios + Página + formulário ->
+  // relatório (leads, alcance, impressões, gasto, cliques, CTR, custo por
+  // lead) com atualização automática a cada 60 s. A ligação manual continua
+  // como alternativa, sem apagar nada.
+  function metaInsightsHtml(ins) {
+    if (!ins) return emptyState('Ainda não há dados da campanha', 'Liga o Facebook acima ou regista uma campanha manualmente.');
+    var a = ins.account || {};
+    function kpi(label, value, sub) {
+      return '<div class="card"><div class="stat-num">' + value + '</div><div class="stat-label">' + esc(label) + '</div>' + (sub ? '<div class="small muted">' + esc(sub) + '</div>' : '') + '</div>';
+    }
+    var camps = ins.campaigns || [];
+    var src = ins.source === 'meta' ? 'Dados do Meta (ao vivo)' : 'Dados guardados (ligação manual)';
+    return '<p class="small muted">Fonte: ' + esc(src) + ' · Atualizado às ' + fmtDateTime(ins.fetched_at) +
+      (ins.live === false && ins.source === 'meta' ? ' · em cache (atualiza de 60 em 60 s)' : '') +
+      '<br>O Meta atrasa os dados de anúncios alguns minutos; os leads do formulário chegam em tempo real pelo webhook.</p>' +
+      '<div class="grid grid-4">' +
+      kpi('Leads gerados', num(a.leads), 'últimos 30 dias') +
+      kpi('Alcance', num(a.reach), 'pessoas alcançadas') +
+      kpi('Impressões', num(a.impressions), 'vezes exibido') +
+      kpi('Gasto', a.spend != null ? money(a.spend) : '—', 'últimos 30 dias') + '</div>' +
+      '<div class="grid grid-4 mt">' +
+      kpi('Cliques', num(a.clicks), a.ctr != null ? ('CTR ' + Number(a.ctr).toLocaleString('pt-BR') + '%') : 'CTR —') +
+      kpi('CTR', a.ctr != null ? (Number(a.ctr).toLocaleString('pt-BR') + '%') : '—', 'cliques / impressões') +
+      kpi('CPM', a.cpm != null ? money(a.cpm) : '—', 'custo por 1 000 impressões') +
+      kpi('Custo por lead', a.cost_per_lead != null ? money(a.cost_per_lead) : '—', 'gasto / leads') + '</div>' +
+      '<div class="card mt"><h3>Campanhas</h3>' +
+      (camps.length ? '<div class="table-wrap"><table><thead><tr><th>Campanha</th><th>Gasto</th><th>Alcance</th><th>Impressões</th><th>Cliques</th><th>Leads</th><th>Custo/lead</th></tr></thead><tbody>' +
+        camps.map(function (c) {
+          return '<tr><td><strong>' + esc(c.name || 'Sem nome') + '</strong></td><td>' + money(c.spend || 0) + '</td><td>' + num(c.reach) + '</td><td>' + num(c.impressions) + '</td><td>' + num(c.clicks) + '</td><td>' + num(c.leads) + '</td><td>' + (c.cost_per_lead != null ? money(c.cost_per_lead) : '—') + '</td></tr>';
+        }).join('') + '</tbody></table></div>'
+        : emptyState('Ainda não há campanhas com dados', 'Liga o Facebook e escolhe a conta de anúncios, ou regista uma campanha manualmente.')) + '</div>';
+  }
+  async function loadMetaInsights(box) {
+    box.innerHTML = loadingHtml('A carregar o relatório…');
+    try {
+      var r = await get('/api/crm/meta/insights');
+      box.innerHTML = metaInsightsHtml(r);
+    } catch (e) {
+      box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>';
+    }
+  }
   async function renderMeta(viewEl) {
-    var meta = await get('/api/crm/meta').catch(function (e) { return null; });
-    var campaigns = await get('/api/crm/meta/campaigns').catch(function () { return []; });
-    var campList = Array.isArray(campaigns) ? campaigns : (campaigns.campaigns || []);
+    var metaRes = await get('/api/crm/meta').catch(function (e) { return null; });
+    var oauth = (metaRes && metaRes.oauth) || {};
+    var m = (metaRes && (metaRes.meta || metaRes)) || {};
+    var mapping = m.field_mapping || m.mapping || {};
     var syncLog = await get('/api/crm/meta/sync-log').catch(function () { return []; });
     var logList = Array.isArray(syncLog) ? syncLog : (syncLog.log || syncLog.entries || []);
-    var m = (meta && (meta.meta || meta)) || {};
-    var mapping = m.field_mapping || m.mapping || {};
-    viewEl.innerHTML = viewHead('Meta Ads', 'Ligação com as campanhas de formulário do Meta e importação de leads.') +
-      '<div class="grid grid-2"><div class="card"><h3>Ligação do Meta</h3>' +
-      '<p>Estado: ' + (m.status ? '<span class="badge badge-green">' + esc(m.status) + '</span>' : '<span class="badge badge-grey">Sem ligação registada</span>') + '</p>' +
-      '<p class="small muted">Última sincronização: ' + fmtDateTime(m.last_sync || m.last_sync_at) + '</p>' +
+    // Resultado do callback OAuth: #/crm/meta?meta=connected
+    var hashQuery = (location.hash.split('?')[1] || '');
+    var metaResult = new URLSearchParams(hashQuery).get('meta');
+    var resultNote = '';
+    if (metaResult === 'connected') resultNote = '<p class="ok-text">Facebook ligado com sucesso. Agora escolhe a conta de anúncios e o formulário abaixo.</p>';
+    else if (metaResult === 'denied') resultNote = '<p class="error-text">A ligação ao Facebook foi cancelada. Podes tentar outra vez.</p>';
+    else if (metaResult === 'expired') resultNote = '<p class="error-text">A ligação expirou antes de terminar. Clica outra vez em "Conectar com o Facebook".</p>';
+    else if (metaResult === 'error') resultNote = '<p class="error-text">Não foi possível ligar ao Facebook. Verifica a app do Meta e tenta outra vez.</p>';
+    var connectHtml;
+    if (!oauth.configured) {
+      connectHtml = '<p class="error-text">A app do Meta ainda não está configurada pela Worklab. Enquanto isso, usa a ligação manual abaixo.</p>';
+    } else if (oauth.connected) {
+      connectHtml = '<p><span class="badge badge-green">Conectado</span> ' + (oauth.facebook_user_name ? esc(oauth.facebook_user_name) : 'Facebook ligado') + '</p>' +
+        '<p class="small muted">Token válido até: ' + fmtDateTime(oauth.token_expires_at) + ' (renova-se sozinho)</p>' +
+        '<button class="btn btn-outline" id="btn-meta-disconnect" type="button">Desligar o Facebook</button>';
+    } else {
+      connectHtml = '<p class="small muted">Faz login com o Facebook da empresa e aprova as permissões (Páginas, anúncios e leads). O WorkHub nunca vê nem guarda a tua senha do Facebook.</p>' +
+        '<button class="btn btn-facebook" id="btn-meta-connect" type="button">Conectar com o Facebook</button>';
+    }
+    var selectHtml = '';
+    if (oauth.connected) {
+      selectHtml = '<div class="card mt"><h3>Escolher conta e formulário</h3>' +
+        '<p class="small muted">Depois de ligado, escolhe a conta de anúncios e o formulário que estás a usar. Os leads desse formulário passam a cair no funil.</p>' +
+        '<form id="form-meta-select">' +
+        '<label>Conta de anúncios<select name="ad_account_id" id="sel-ad-account"><option value="">A carregar…</option></select></label>' +
+        '<label>Página<select name="page_id" id="sel-page"><option value="">A carregar…</option></select></label>' +
+        '<label>Formulário<select name="form_id" id="sel-form"><option value="">Escolhe primeiro a Página</option></select></label>' +
+        '<button class="btn btn-gold" type="submit">Guardar seleção</button> <span id="select-status" class="small muted"></span></form></div>';
+    }
+    viewEl.innerHTML = viewHead('Meta Ads', 'Liga o Facebook, escolhe a conta e o formulário, e acompanha a campanha.') + resultNote +
+      '<div class="grid grid-2"><div class="card"><h3>Conectar com o Facebook</h3>' + connectHtml +
+      '<p class="small muted mt">Estado: ' + (m.status ? '<span class="badge badge-green">' + esc(m.status) + '</span>' : '<span class="badge badge-grey">Sem ligação registada</span>') + '</p>' +
+      '<p class="small muted">Última sincronização: ' + fmtDateTime(m.last_sync || m.last_sync_at) + '</p></div>' +
+      '<div class="card"><h3>Relatório da campanha</h3>' +
+      '<p class="small muted">Atualiza sozinho a cada 60 segundos enquanto estiveres nesta página.</p>' +
+      '<button class="btn btn-gold" id="btn-meta-refresh" type="button">Atualizar agora</button> ' +
+      '<button class="btn btn-outline" id="btn-meta-sync" type="button">Sincronizar leads</button>' +
+      '<p id="sync-status" class="small muted"></p></div></div>' +
+      selectHtml +
+      '<div id="meta-insights" class="mt">' + loadingHtml('A carregar o relatório…') + '</div>' +
+      '<div class="card mt"><h3>Ligação manual (alternativa)</h3>' +
+      '<p class="small muted">Se ainda não ligaste pelo Facebook, podes guardar a conta, a Página e o formulário à mão, como antes.</p>' +
       '<form id="form-meta"><label>Conta de anúncios<input name="ad_account" value="' + esc(m.ad_account || m.ad_account_id || '') + '" placeholder="Ex.: act_123…"></label>' +
       '<label>Nome da Página<input name="page_name" value="' + esc(m.page_name || '') + '"></label>' +
       '<label>ID da Página<input name="page_id" value="' + esc(m.page_id || '') + '"></label>' +
       '<label>Nome do formulário<input name="form_name" value="' + esc(m.form_name || '') + '"></label>' +
       '<label>ID do formulário<input name="form_id" value="' + esc(m.form_id || '') + '"></label>' +
       '<label>Mapeamento de campos (um por linha: campo do formulário = campo do CRM)<textarea name="field_mapping" rows="3" placeholder="nome = name&#10;telefone = phone">' + esc(typeof mapping === 'string' ? mapping : Object.keys(mapping).map(function (k) { return k + ' = ' + mapping[k]; }).join('\n')) + '</textarea></label>' +
-      '<button class="btn btn-gold" type="submit">Guardar ligação</button></form></div>' +
-      '<div><div class="card"><h3>Campanhas</h3>' +
-      (campList.length ? campList.map(function (c) { return '<div class="list-item"><span><strong>' + esc(c.name || 'Sem nome') + '</strong><br><span class="small muted">' + esc(c.status || '') + ' · ' + fmtDate(c.created_at) + '</span></span></div>'; }).join('') : emptyState('Ainda não há campanhas registadas', 'Regista a primeira campanha abaixo.')) +
+      '<button class="btn btn-gold" type="submit">Guardar ligação manual</button></form></div>' +
+      '<div class="card mt"><h3>Campanhas registadas</h3><div id="meta-campaigns-list">' + loadingHtml() + '</div>' +
       '<form id="form-campaign" class="mt"><label>Nome da campanha<input name="name" required placeholder="Ex.: Casamentos"></label>' +
-      '<label>ID do formulário (se aplicável)<input name="form_id" placeholder=""></label>' +
       '<button class="btn" type="submit">Registar campanha</button></form></div>' +
       '<div class="card mt"><h3>Importar leads por CSV</h3><p class="small muted">Escolhe um ficheiro CSV exportado do Meta. O ficheiro é lido no navegador e as linhas são enviadas para o servidor. Colunas esperadas: nome, telefone, e-mail (e outras colunas do formulário).</p>' +
       '<label> Ficheiro CSV<input type="file" id="csv-file" accept=".csv,text/csv"></label>' +
-      '<button class="btn" id="btn-import-csv" type="button">Importar CSV</button><p id="csv-status" class="small muted"></p></div></div></div>' +
+      '<button class="btn" id="btn-import-csv" type="button">Importar CSV</button><p id="csv-status" class="small muted"></p></div>' +
       '<div class="card mt"><h3>Registo de sincronizações</h3>' +
       (logList.length ? '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Tipo</th><th>Recebidos</th><th>Importados</th><th>Duplicados</th></tr></thead><tbody>' +
         logList.map(function (s) { return '<tr><td>' + fmtDateTime(s.created_at || s.date) + '</td><td>' + esc(s.kind || '—') + '</td><td>' + esc(s.received != null ? s.received : '—') + '</td><td>' + esc(s.imported != null ? s.imported : '—') + '</td><td>' + esc(s.duplicates != null ? s.duplicates : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>'
         : emptyState('Ainda não há sincronizações registadas', 'O registo aparece aqui quando houver uma sincronização.')) + '</div>';
+    var insightsBox = $('#meta-insights');
+    loadMetaInsights(insightsBox);
+    metaRefreshTimer = setInterval(function () { loadMetaInsights(insightsBox); }, 60000);
+    var btnConnect = $('#btn-meta-connect');
+    if (btnConnect) btnConnect.addEventListener('click', async function () {
+      btnConnect.disabled = true; btnConnect.textContent = 'A abrir o Facebook…';
+      try {
+        var r = await post('/api/crm/meta/oauth/start', {});
+        if (r && r.url) window.location.href = r.url;
+      } catch (e) { showError(e.message); btnConnect.disabled = false; btnConnect.textContent = 'Conectar com o Facebook'; }
+    });
+    var btnDisconnect = $('#btn-meta-disconnect');
+    if (btnDisconnect) btnDisconnect.addEventListener('click', async function () {
+      if (!window.confirm('Desligar o Facebook? Os dados guardados ficam, mas o relatório deixa de atualizar.')) return;
+      try { await post('/api/crm/meta/oauth/disconnect', {}); toast('Facebook desligado.'); route(); } catch (e) { showError(e.message); }
+    });
+    $('#btn-meta-refresh').addEventListener('click', function () { loadMetaInsights(insightsBox); });
+    $('#btn-meta-sync').addEventListener('click', async function () {
+      var st = $('#sync-status'); st.textContent = 'A sincronizar leads…';
+      try {
+        var r = await post('/api/crm/meta/sync', {});
+        var l = (r && r.leads) || {};
+        st.textContent = 'Sincronizado: ' + (l.imported || 0) + ' lead(s) novo(s), ' + (l.duplicates || 0) + ' duplicado(s).';
+        toast('Sincronização concluída.');
+        loadMetaInsights(insightsBox);
+      } catch (e) { st.textContent = ''; showError(e.message); }
+    });
+    // Escolha de conta / Página / formulário (só quando ligado).
+    var selAccount = $('#sel-ad-account'), selPage = $('#sel-page'), selForm = $('#sel-form');
+    if (selAccount) {
+      (async function () {
+        try {
+          var acc = await get('/api/crm/meta/oauth/accounts');
+          var accounts = acc.ad_accounts || [], pages = acc.pages || [];
+          selAccount.innerHTML = '<option value="">Escolhe a conta de anúncios</option>' + accounts.map(function (a) { return '<option value="' + esc(a.id) + '"' + (m.ad_account_id === a.id || ('act_' + m.ad_account_id) === a.id ? ' selected' : '') + '>' + esc(a.name || a.id) + ' (' + esc(a.id) + ')</option>'; }).join('');
+          selPage.innerHTML = '<option value="">Escolhe a Página</option>' + pages.map(function (p) { return '<option value="' + esc(p.id) + '"' + (m.page_id === p.id ? ' selected' : '') + '>' + esc(p.name || p.id) + '</option>'; }).join('');
+          if (m.page_id) loadForms(m.page_id);
+        } catch (e) {
+          selAccount.innerHTML = '<option value="">Não foi possível carregar</option>';
+          selPage.innerHTML = '<option value="">Não foi possível carregar</option>';
+          showError(e.message);
+        }
+      })();
+      selPage.addEventListener('change', function () { if (selPage.value) loadForms(selPage.value); });
+      async function loadForms(pageId) {
+        selForm.innerHTML = '<option value="">A carregar formulários…</option>';
+        try {
+          var f = await get('/api/crm/meta/oauth/forms?page_id=' + encodeURIComponent(pageId));
+          var forms = f.forms || [];
+          selForm.innerHTML = forms.length
+            ? '<option value="">Escolhe o formulário</option>' + forms.map(function (fm) { return '<option value="' + esc(fm.id) + '"' + (m.form_id === fm.id ? ' selected' : '') + '>' + esc(fm.name || fm.id) + (fm.leads_count ? ' (' + fm.leads_count + ' leads)' : '') + '</option>'; }).join('')
+            : '<option value="">Esta Página não tem formulários de leads</option>';
+        } catch (e) { selForm.innerHTML = '<option value="">Não foi possível carregar</option>'; showError(e.message); }
+      }
+      $('#form-meta-select').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var pageOpt = selPage.options[selPage.selectedIndex] || {};
+        var formOpt = selForm.options[selForm.selectedIndex] || {};
+        var st = $('#select-status'); st.textContent = 'A guardar…';
+        try {
+          var r = await post('/api/crm/meta/oauth/select', {
+            ad_account_id: selAccount.value, page_id: selPage.value, page_name: pageOpt.textContent || '',
+            form_id: selForm.value, form_name: formOpt.textContent || '',
+          });
+          st.textContent = r.webhook_subscribed ? 'Ligado. Leads em tempo real ativos.' : 'Ligado. (O webhook em tempo real ainda não foi ativado — os leads chegam na sincronização.)';
+          toast('Conta e formulário guardados.');
+          loadMetaInsights(insightsBox);
+        } catch (err) { st.textContent = ''; showError(err.message); }
+      });
+    }
+    // Campanhas registadas (lista simples, como antes).
+    (async function () {
+      var box = $('#meta-campaigns-list'); if (!box) return;
+      try {
+        var campaigns = await get('/api/crm/meta/campaigns').catch(function () { return []; });
+        var campList = Array.isArray(campaigns) ? campaigns : (campaigns.campaigns || []);
+        box.innerHTML = campList.length
+          ? campList.map(function (c) { return '<div class="list-item"><span><strong>' + esc(c.name || 'Sem nome') + '</strong><br><span class="small muted">' + esc(c.status || '') + ' · ' + fmtDate(c.created_at) + '</span></span><span><strong>' + money(c.spend || 0) + '</strong><br><span class="small muted">' + num(c.leads_count) + ' leads</span></span></div>'; }).join('')
+          : emptyState('Ainda não há campanhas registadas', 'Regista a primeira campanha abaixo.');
+      } catch (e) { box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
+    })();
     $('#form-meta').addEventListener('submit', async function (e) {
       e.preventDefault(); var v = formValues(e.target);
       var mapping = {};
@@ -1072,7 +1233,7 @@
         var parts = line.split('=');
         if (parts.length >= 2) mapping[parts[0].trim()] = parts.slice(1).join('=').trim();
       });
-      try { await put('/api/crm/meta', { ad_account_id: v.ad_account || null, page_name: v.page_name || null, page_id: v.page_id || null, form_name: v.form_name || null, form_id: v.form_id || null, field_mapping: mapping }); toast('Ligação do Meta guardada.'); route(); } catch (err) { showError(err.message); }
+      try { await put('/api/crm/meta', { ad_account_id: v.ad_account || null, page_name: v.page_name || null, page_id: v.page_id || null, form_name: v.form_name || null, form_id: v.form_id || null, field_mapping: mapping }); toast('Ligação manual guardada.'); route(); } catch (err) { showError(err.message); }
     });
     $('#form-campaign').addEventListener('submit', async function (e) {
       e.preventDefault();
