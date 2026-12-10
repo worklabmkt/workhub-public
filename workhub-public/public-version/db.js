@@ -1,4 +1,4 @@
-// db.js — Camada de dados do WorkHub público.
+// db.js — Camada de dados do WorkHub público. (fix sessões v2 — 10 dez 2026)
 // Duas implementações com a MESMA interface:
 //  - Postgres (via `pg`), quando DATABASE_URL está definida — OBRIGATÓRIO em produção (Railway).
 //  - Arquivo JSON local em ./data/workhub-data.json, quando DATABASE_URL NÃO está definida
@@ -167,6 +167,10 @@ async function initPostgres() {
       .join(', ');
     await pool.query(`CREATE TABLE IF NOT EXISTS "${table}" (${defs})`);
   }
+  // Migração defensiva: a tabela sessions não tem coluna id, mas versões
+  // anteriores do insert() tentavam gravar uma. Garante que a coluna existe
+  // para que o login não falhe, seja qual for a versão do insert em execução.
+  await pool.query('ALTER TABLE "sessions" ADD COLUMN IF NOT EXISTS "id" TEXT');
 }
 
 function pgRow(table, row) {
@@ -292,6 +296,7 @@ async function insert(table, row) {
   const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
     ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
   if (!record[pk]) record[pk] = newId();
+  if (pk !== 'id') delete record.id; // sessions/company_access/etc. não têm coluna id própria
   if ('created_at' in COLUMNS[table] && !record.created_at) record.created_at = nowIso();
   if (table === 'leads' && !record.updated_at) record.updated_at = nowIso();
   if (table === 'sessions' && !record.created_at) record.created_at = nowIso();
