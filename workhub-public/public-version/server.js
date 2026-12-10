@@ -283,7 +283,14 @@ async function seedDemoIfEmpty() {
   if (!SEED_DEMO) return;
   const companies = await db.list('companies');
   if (companies.length > 0) return;
-  console.log('[seed] Banco vazio — criando empresas demo...');
+  await seedDemoCompanies();
+}
+
+// Cria as 3 empresas demo, uma a uma, sem duplicar: se uma demo já existir
+// (pelo e-mail), ela é ignorada e as outras são criadas. Nunca apaga nada.
+async function seedDemoCompanies() {
+  const created = [], existing = [];
+  console.log('[seed] Criando empresas demo...');
 
   async function makeCompany(name, contactName, email, code) {
     const company = await db.insert('companies', { name, contact_name: contactName, email, status: 'active' });
@@ -304,6 +311,7 @@ async function seedDemoIfEmpty() {
   const demoStages = ['novo', 'novo', 'em_atendimento', 'qualificado', 'proposta_enviada', 'em_negociacao', 'venda_realizada', 'perdido', 'em_atendimento'];
 
   // 1) Horizonte Imóveis — Demo
+  if (await db.findOne('companies', { email: 'demo@worklab.com.br' })) { existing.push('Horizonte Imóveis — Demo'); } else {
   const imoveis = await makeCompany('Horizonte Imóveis — Demo', 'Demo Imóveis', 'demo@worklab.com.br', 'demo1234');
   for (let i = 0; i < 9; i++) {
     await makeLead(imoveis.id, {
@@ -322,8 +330,11 @@ async function seedDemoIfEmpty() {
   const conv = await db.insert('whatsapp_conversations', { company_id: imoveis.id, contact_name: demoNames.imoveis[0], phone: '11980000000' });
   await db.insert('whatsapp_messages', { conversation_id: conv.id, direction: 'in', body: 'Olá! Vi o anúncio e quero saber mais sobre os imóveis. (mensagem de demonstração)' });
   await db.insert('whatsapp_messages', { conversation_id: conv.id, direction: 'out', body: 'Olá! Claro, vou te enviar as opções disponíveis. (resposta de demonstração)' });
+  created.push('Horizonte Imóveis — Demo');
+  }
 
   // 2) Patas & Pelos Pet Shop — Demo
+  if (await db.findOne('companies', { email: 'petshop@demo.worklab.com.br' })) { existing.push('Patas & Pelos Pet Shop — Demo'); } else {
   const pet = await makeCompany('Patas & Pelos Pet Shop — Demo', 'Demo Pet Shop', 'petshop@demo.worklab.com.br', 'petshop1234');
   const petFields = [
     ['pet_name', 'Nome do pet', 'text'], ['pet_species', 'Espécie', 'text'],
@@ -338,8 +349,19 @@ async function seedDemoIfEmpty() {
       custom_fields: { pet_name: petNames[i], pet_species: i % 2 ? 'Gato' : 'Cão', pet_breed: 'SRD', pet_age: `${1 + (i % 8)} anos`, pet_service: i % 2 ? 'Banho e tosa' : 'Consulta' },
     });
   }
+  const petLeads = await db.list('leads', { company_id: pet.id });
+  for (let i = 0; i < 3; i++) {
+    await db.insert('followups', { company_id: pet.id, lead_id: petLeads[i].id, title: `Retornar contato — ${demoNames.petshop[i]}`, due_at: new Date(Date.now() + (i + 1) * 86400000).toISOString(), done: false });
+  }
+  await db.insert('team_members', { company_id: pet.id, name: 'Carla Pet (demo)', role: 'Atendimento', email: 'carla@exemplo.com' });
+  const petConv = await db.insert('whatsapp_conversations', { company_id: pet.id, contact_name: demoNames.petshop[0], phone: '11981000000' });
+  await db.insert('whatsapp_messages', { conversation_id: petConv.id, direction: 'in', body: 'Olá! Quero agendar banho e tosa para o Thor. (mensagem de demonstração)' });
+  await db.insert('whatsapp_messages', { conversation_id: petConv.id, direction: 'out', body: 'Olá! Claro, temos horário amanhã de manhã. (resposta de demonstração)' });
+  created.push('Patas & Pelos Pet Shop — Demo');
+  }
 
   // 3) Rota Livre Viagens — Demo
+  if (await db.findOne('companies', { email: 'turismo@demo.worklab.com.br' })) { existing.push('Rota Livre Viagens — Demo'); } else {
   const tur = await makeCompany('Rota Livre Viagens — Demo', 'Demo Viagens', 'turismo@demo.worklab.com.br', 'turismo1234');
   const turFields = [
     ['destination', 'Destino', 'text'], ['travel_date', 'Data da viagem', 'date'], ['travelers', 'Número de viajantes', 'number'],
@@ -353,7 +375,19 @@ async function seedDemoIfEmpty() {
       custom_fields: { destination: destinations[i], travel_date: `2027-0${1 + (i % 6)}-15`, travelers: String(2 + (i % 3)) },
     });
   }
-  console.log('[seed] Empresas demo criadas: Horizonte Imóveis, Patas & Pelos Pet Shop, Rota Livre Viagens.');
+  const turLeads = await db.list('leads', { company_id: tur.id });
+  for (let i = 0; i < 3; i++) {
+    await db.insert('followups', { company_id: tur.id, lead_id: turLeads[i].id, title: `Retornar contato — ${demoNames.turismo[i]}`, due_at: new Date(Date.now() + (i + 1) * 86400000).toISOString(), done: false });
+  }
+  await db.insert('team_members', { company_id: tur.id, name: 'Rafa Viagens (demo)', role: 'Consultor', email: 'rafa@exemplo.com' });
+  const turConv = await db.insert('whatsapp_conversations', { company_id: tur.id, contact_name: demoNames.turismo[0], phone: '11982000000' });
+  await db.insert('whatsapp_messages', { conversation_id: turConv.id, direction: 'in', body: 'Olá! Quero um pacote para Porto Seguro. (mensagem de demonstração)' });
+  await db.insert('whatsapp_messages', { conversation_id: turConv.id, direction: 'out', body: 'Olá! Vou te enviar as opções de pacote. (resposta de demonstração)' });
+  created.push('Rota Livre Viagens — Demo');
+  }
+  console.log('[seed] Empresas demo criadas: ' + (created.join(', ') || 'nenhuma') + ' | já existiam: ' + (existing.join(', ') || 'nenhuma'));
+  await db.audit('owner', 'criar_empresas_demo', null, { created, existing });
+  return { created, existing };
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +563,12 @@ async function handleRequest(req, res) {
         })),
         company_list: summaries,
       });
+    }
+    // POST /api/owner/seed-demo — só o dono: cria as 3 empresas demo a pedido,
+    // sem apagar nada e sem duplicar as que já existem (pelo e-mail).
+    if (method === 'POST' && pathname === '/api/owner/seed-demo') {
+      const result = await seedDemoCompanies();
+      return sendJson(res, 200, { ok: true, created: result.created, existing: result.existing });
     }
     // GET/POST /api/owner/finance — contrato do Muse: amount (R$), type
     // receita/despesa, date (vencimento), company, contract_id.
