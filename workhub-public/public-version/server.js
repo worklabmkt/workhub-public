@@ -26,6 +26,38 @@ const COMPANY_STATUSES = ['pending_approval', 'active', 'suspended', 'closed'];
 const SESSION_DAYS = 30;
 
 // ---------------------------------------------------------------------------
+// Meta Ads — ligação OAuth com o Facebook (ver README.md, "Ligar o Meta").
+// O cliente clica em "Conectar com o Facebook", faz login no Facebook e
+// aprova as permissões; o WorkHub guarda o token de acesso ENCRIPTADO
+// (AES-256-GCM) e nunca o devolve ao frontend. Sem META_APP_ID /
+// META_APP_SECRET configurados, o botão mostra a mensagem de configuração
+// e a ligação manual continua a funcionar como alternativa.
+// Permissões pedidas (App Review necessário para uso real):
+//   public_profile, pages_show_list, pages_read_engagement,
+//   pages_manage_ads, pages_manage_metadata, ads_read, ads_management,
+//   leads_retrieval, business_management.
+// "Tempo real", com honestidade: os LEADS chegam em tempo real pelo webhook
+// leadgen (segundos); os dados de anúncios (gasto, alcance, impressões) do
+// Meta têm atraso próprio (minutos) — o relatório atualiza sozinho a cada
+// 60 s e tem botão "Atualizar agora".
+// ---------------------------------------------------------------------------
+const META_GRAPH_VERSION = 'v22.0';
+const META_SCOPES = [
+  'public_profile', 'pages_show_list', 'pages_read_engagement',
+  'pages_manage_ads', 'pages_manage_metadata', 'ads_read', 'ads_management',
+  'leads_retrieval', 'business_management',
+];
+const META_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const META_INSIGHTS_MIN_INTERVAL_MS = 60 * 1000; // 60 s entre chamadas ao Meta
+const oauthStates = new Map(); // state -> { companyId, createdAt }
+const insightsCache = new Map(); // companyId -> { at, data }
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of oauthStates) if (now - v.createdAt > META_OAUTH_STATE_TTL_MS) oauthStates.delete(k);
+}, 5 * 60 * 1000).unref();
+
+
+// ---------------------------------------------------------------------------
 // Utilidades
 // ---------------------------------------------------------------------------
 function sendJson(res, status, obj) {
@@ -210,6 +242,259 @@ function auditDetail(a) {
   const keys = Object.keys(d);
   if (!keys.length) return '';
   return keys.map((k) => k + ': ' + d[k]).join(' · ');
+}
+
+// --- Meta OAuth: encriptação do token, Graph API, insights e sync ---------
+function metaAppConfigured() {
+  return Boolean(process.env.META_APP_ID && process.env.META_APP_SECRET);
+}
+function metaRedirectUri() {
+  // Tem de ser EXATAMENTE o URI registado no Meta for Developers
+  // (Facebook Login > Valid OAuth Redirect URIs).
+  if (process.env.META_REDIRECT_URI) return process.env.META_REDIRECT_URI;
+  const base = (process.env.BASE_URL || '').replace(/\/$/, '');
+  if (base) return base + '/api/crm/meta/oauth/callback';
+  return '/api/crm/meta/oauth/callback'; // só para testes locais sem BASE_URL
+}
+function metaTokenKey() {
+  if (process.env.META_TOKEN_KEY && /^[0-9a-f]{64}$/i.test(String(process.env.META_TOKEN_KEY).trim())) {
+    return Buffer.from(String(process.env.META_TOKEN_KEY).trim(), 'hex');
+  }
+  // Sem META_TOKEN_KEY: deriva uma chave do SESSION_SECRET (não ideal, mas
+  // mantém o token encriptado em repouso; define META_TOKEN_KEY em produção).
+  return crypto.scryptSync(String(SESSION_SECRET || 'workhub-dev'), 'workhub-meta-token', 32);
+}
+function encryptMetaToken(plain) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', metaTokenKey(), iv);
+  const ct = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), ct]).toString('base64');
+}
+function decryptMetaToken(enc) {
+  const buf = Buffer.from(String(enc), 'base64');
+  const iv = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const ct = buf.subarray(28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', metaTokenKey(), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+}
+async function graphGet(path, token, params) {
+  const qs = new URLSearchParams({ access_token: token, ...(params || {}) });
+  const res = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + path + '?' + qs.toString());
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const e = (data && data.error) || {};
+    const err = new Error(e.message || ('Erro do Meta (HTTP ' + res.status + ')'));
+    err.metaCode = e.code; err.metaSubcode = e.error_subcode;
+    throw err;
+  }
+  return data;
+}
+async function graphPost(path, token, params) {
+  const body = new URLSearchParams({ access_token: token, ...(params || {}) });
+  const res = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const e = (data && data.error) || {};
+    const err = new Error(e.message || ('Erro do Meta (HTTP ' + res.status + ')'));
+    err.metaCode = e.code; err.metaSubcode = e.error_subcode;
+    throw err;
+  }
+  return data;
+}
+async function getMetaToken(companyId) {
+  const row = await db.findOne('meta_oauth_tokens', { company_id: companyId }).catch(() => null);
+  if (!row || !row.access_token_encrypted) return null;
+  try {
+    return { ...row, access_token: decryptMetaToken(row.access_token_encrypted) };
+  } catch { return null; }
+}
+async function storeMetaToken(companyId, token, expiresInSeconds, fbUser) {
+  const expiresAt = expiresInSeconds ? new Date(Date.now() + Number(expiresInSeconds) * 1000).toISOString() : null;
+  return db.upsert('meta_oauth_tokens', 'company_id', {
+    company_id: companyId,
+    access_token_encrypted: encryptMetaToken(token),
+    token_expires_at: expiresAt,
+    scopes: META_SCOPES.join(','),
+    facebook_user_id: (fbUser && fbUser.id) || null,
+    facebook_user_name: (fbUser && fbUser.name) || null,
+    updated_at: new Date().toISOString(),
+  });
+}
+// Troca o token curto por um de longa duração (~60 dias) e renova-o quando
+// faltar menos de 7 dias para expirar.
+async function ensureFreshMetaToken(companyId) {
+  const tok = await getMetaToken(companyId);
+  if (!tok) return null;
+  const exp = tok.token_expires_at ? new Date(tok.token_expires_at) : null;
+  if (exp && exp.getTime() - Date.now() > 7 * 24 * 60 * 60 * 1000) return tok;
+  try {
+    const qs = new URLSearchParams({
+      grant_type: 'fb_exchange_token', client_id: process.env.META_APP_ID,
+      client_secret: process.env.META_APP_SECRET, fb_exchange_token: tok.access_token,
+    });
+    const res = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + '/oauth/access_token?' + qs.toString());
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.access_token) {
+      await storeMetaToken(companyId, data.access_token, data.expires_in, { id: tok.facebook_user_id, name: tok.facebook_user_name });
+      return { ...tok, access_token: data.access_token };
+    }
+  } catch (e) { console.error('[meta] renovação do token falhou:', e.message); }
+  return tok; // usa o token atual enquanto for válido
+}
+function normalizeAdAccountId(raw) {
+  if (!raw) return null;
+  return String(raw).replace(/^act_/, '').trim();
+}
+function leadActionsValue(actions) {
+  if (!Array.isArray(actions)) return 0;
+  const lead = actions.find((a) => a.action_type === 'lead');
+  return lead ? Number(lead.value) || 0 : 0;
+}
+// Lê os insights do Meta (conta + campanhas). Com cache de 60 s: chamadas
+// seguidas devolvem os dados guardados e dizem de quando são.
+async function fetchMetaInsights(companyId, cfg, opts) {
+  const force = Boolean(opts && opts.force);
+  const cached = insightsCache.get(companyId);
+  if (!force && cached && Date.now() - cached.at < META_INSIGHTS_MIN_INTERVAL_MS) {
+    return { ...cached.data, live: false, cached: true };
+  }
+  const tok = await ensureFreshMetaToken(companyId);
+  const accountId = cfg && normalizeAdAccountId(cfg.ad_account_id);
+  // Sem token ou sem conta de anúncios: devolve os dados guardados
+  // manualmente (meta_campaigns) e diz que não é ao vivo.
+  if (!tok || !accountId) {
+    const stored = await db.list('meta_campaigns', { company_id: companyId });
+    const leads = await db.list('leads', { company_id: companyId });
+    const metaLeads = leads.filter((l) => l.source === 'meta_ads');
+    const spend = stored.reduce((t, c) => t + (Number(c.spend) || 0), 0);
+    const impressions = stored.reduce((t, c) => t + (Number(c.impressions) || 0), 0);
+    const clicks = stored.reduce((t, c) => t + (Number(c.clicks) || 0), 0);
+    const reach = stored.reduce((t, c) => t + (Number(c.reach) || 0), 0);
+    const storedLeads = stored.reduce((t, c) => t + (Number(c.leads_count) || 0), 0);
+    const totalLeads = Math.max(metaLeads.length, storedLeads);
+    const data = {
+      source: 'manual', live: false, cached: false,
+      fetched_at: new Date().toISOString(),
+      account: {
+        spend, impressions, reach, clicks,
+        ctr: impressions > 0 ? (clicks / impressions) * 100 : null,
+        cpm: impressions > 0 && spend > 0 ? (spend / impressions) * 1000 : null,
+        leads: totalLeads,
+        cost_per_lead: totalLeads > 0 && spend > 0 ? spend / totalLeads : null,
+      },
+      campaigns: stored.map((c) => ({
+        id: c.meta_campaign_id || c.id, name: c.name, status: c.status || null,
+        spend: Number(c.spend) || 0, impressions: Number(c.impressions) || 0,
+        reach: Number(c.reach) || 0, clicks: Number(c.clicks) || 0,
+        leads: Number(c.leads_count) || 0,
+        ctr: Number(c.impressions) > 0 ? (Number(c.clicks) / Number(c.impressions)) * 100 : null,
+        cpm: Number(c.impressions) > 0 && Number(c.spend) > 0 ? (Number(c.spend) / Number(c.impressions)) * 1000 : null,
+        cost_per_lead: Number(c.leads_count) > 0 && Number(c.spend) > 0 ? Number(c.spend) / Number(c.leads_count) : null,
+      })),
+    };
+    insightsCache.set(companyId, { at: Date.now(), data });
+    return { ...data, cached: false };
+  }
+  const fields = 'spend,impressions,reach,clicks,ctr,cpm,actions';
+  const accountData = await graphGet('/act_' + accountId + '/insights', tok.access_token, { fields, date_preset: 'last_30d', level: 'account' });
+  const campData = await graphGet('/act_' + accountId + '/insights', tok.access_token, { fields: 'campaign_id,campaign_name,' + fields, date_preset: 'last_30d', level: 'campaign', limit: 50 });
+  const acc = (accountData.data && accountData.data[0]) || {};
+  const leads = await db.list('leads', { company_id: companyId });
+  const metaLeads = leads.filter((l) => l.source === 'meta_ads');
+  const campaigns = [];
+  for (const row of (campData.data || [])) {
+    const campLeads = leadActionsValue(row.actions);
+    const camp = {
+      id: row.campaign_id || null, name: row.campaign_name || 'Sem nome', status: null,
+      spend: Number(row.spend) || 0, impressions: Number(row.impressions) || 0,
+      reach: Number(row.reach) || 0, clicks: Number(row.clicks) || 0,
+      leads: campLeads,
+      ctr: row.ctr != null ? Number(row.ctr) : null,
+      cpm: row.cpm != null ? Number(row.cpm) : null,
+      cost_per_lead: campLeads > 0 && Number(row.spend) > 0 ? Number(row.spend) / campLeads : null,
+    };
+    campaigns.push(camp);
+    // Guarda os números no CRM para o relatório continuar a funcionar
+    // mesmo sem token (e para o Painel/Relatórios usarem valores reais).
+    const existing = camp.id
+      ? (await db.list('meta_campaigns', { company_id: companyId })).find((c) => c.meta_campaign_id === camp.id)
+      : null;
+    if (existing) {
+      await db.update('meta_campaigns', existing.id, {
+        spend: camp.spend, impressions: camp.impressions, reach: camp.reach,
+        clicks: camp.clicks, leads_count: camp.leads, updated_at: new Date().toISOString(),
+      });
+    } else {
+      await db.insert('meta_campaigns', {
+        company_id: companyId, name: camp.name, meta_campaign_id: camp.id,
+        spend: camp.spend, impressions: camp.impressions, reach: camp.reach,
+        clicks: camp.clicks, leads_count: camp.leads, status: null,
+      });
+    }
+  }
+  const spend = Number(acc.spend) || 0;
+  const impressions = Number(acc.impressions) || 0;
+  const clicks = Number(acc.clicks) || 0;
+  const data = {
+    source: 'meta', live: true, cached: false,
+    fetched_at: new Date().toISOString(),
+    account: {
+      spend, impressions, reach: Number(acc.reach) || 0, clicks,
+      ctr: acc.ctr != null ? Number(acc.ctr) : (impressions > 0 ? (clicks / impressions) * 100 : null),
+      cpm: acc.cpm != null ? Number(acc.cpm) : null,
+      leads: leadActionsValue(acc.actions) || metaLeads.length,
+      cost_per_lead: metaLeads.length > 0 && spend > 0 ? spend / metaLeads.length : null,
+    },
+    campaigns,
+  };
+  insightsCache.set(companyId, { at: Date.now(), data });
+  return data;
+}
+// Mapeia field_data de um lead do Meta (GET /{leadgen_id}) para o CRM.
+function mapMetaLeadFields(fieldData, extra) {
+  const byName = {};
+  for (const f of (fieldData || [])) byName[String(f.name || '').toLowerCase()] = Array.isArray(f.values) ? f.values[0] : (f.values || '');
+  const custom = {};
+  for (const [k, v] of Object.entries(byName)) {
+    if (!['full_name', 'name', 'phone_number', 'phone', 'email', 'company_name', 'company'].includes(k)) custom[k] = v;
+  }
+  return {
+    name: byName.full_name || byName.name || '',
+    phone: byName.phone_number || byName.phone || '',
+    email: byName.email || '',
+    company_name: byName.company_name || byName.company || '',
+    custom_fields: custom,
+    ...(extra || {}),
+  };
+}
+// Puxa os leads do formulário escolhido (GET /{form_id}/leads) e importa os novos.
+async function syncMetaFormLeads(companyId, cfg, tok) {
+  if (!cfg || !cfg.form_id || !tok) return { imported: 0, duplicates: 0, invalid: 0, received: 0 };
+  const data = await graphGet('/' + cfg.form_id + '/leads', tok.access_token, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id', limit: 100 });
+  const campNames = {};
+  try {
+    const ins = await fetchMetaInsights(companyId, cfg, { force: false });
+    for (const c of (ins.campaigns || [])) if (c.id) campNames[c.id] = c.name;
+  } catch { /* o nome da campanha é opcional */ }
+  let imported = 0, duplicates = 0, invalid = 0;
+  for (const row of (data.data || [])) {
+    const mapped = mapMetaLeadFields(row.field_data, {
+      meta_lead_id: row.id || null,
+      meta_campaign_id: row.campaign_id || null,
+      meta_campaign_name: (row.campaign_id && campNames[row.campaign_id]) || null,
+      campaign: (row.campaign_id && campNames[row.campaign_id]) || null,
+      adset: row.adset_id || null, ad: row.ad_id || null,
+      lead_date: row.created_time || null, source: 'meta_ads',
+    });
+    if (!mapped.name && !mapped.phone && !mapped.email) { invalid++; continue; }
+    const r = await insertLeadDeduped(companyId, mapped);
+    if (r.duplicate) duplicates++; else imported++;
+  }
+  return { imported, duplicates, invalid, received: (data.data || []).length };
 }
 
 // --- Contrato da API do dono (como no WorkHub do Muse) ----------------------
@@ -509,6 +794,121 @@ async function handleRequest(req, res) {
     await db.insert('meta_sync_log', { company_id: companyId, kind: 'webhook', received: 1, imported: result.duplicate ? 0 : 1, duplicates: result.duplicate ? 1 : 0, invalid: 0 });
     if (result.duplicate) return sendJson(res, 201, { ok: true, duplicado: true, imported: false });
     return sendJson(res, 201, { ok: true, imported: true, lead_id: result.lead.id });
+  }
+
+  // --- Callback OAuth do Facebook (público; a segurança é o `state`) --------
+  // O Facebook redireciona para aqui depois do login/aprovações. Troca o
+  // `code` por token, guarda-o encriptado e volta para a aba Meta Ads.
+  if (method === 'GET' && pathname === '/api/crm/meta/oauth/callback') {
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const errParam = url.searchParams.get('error');
+    const redirectBase = (process.env.BASE_URL || '').replace(/\/$/, '');
+    const appUrl = redirectBase || '';
+    const back = (q) => {
+      res.writeHead(302, { Location: appUrl + '/#/crm/meta' + q });
+      return res.end();
+    };
+    if (errParam) { console.error('[meta] OAuth negado:', errParam, url.searchParams.get('error_description') || ''); return back('?meta=denied'); }
+    const st = state ? oauthStates.get(state) : null;
+    if (!st || !code) return back('?meta=error');
+    oauthStates.delete(state);
+    if (Date.now() - st.createdAt > META_OAUTH_STATE_TTL_MS) return back('?meta=expired');
+    if (!metaAppConfigured()) return back('?meta=not_configured');
+    try {
+      const redirectUri = metaRedirectUri();
+      const qs = new URLSearchParams({
+        client_id: process.env.META_APP_ID, redirect_uri: redirectUri,
+        client_secret: process.env.META_APP_SECRET, code,
+      });
+      let resTok = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + '/oauth/access_token?' + qs.toString());
+      let tokData = await resTok.json().catch(() => ({}));
+      if (!resTok.ok || !tokData.access_token) throw new Error((tokData.error && tokData.error.message) || 'Troca do código falhou.');
+      // Token de longa duração (~60 dias).
+      const qs2 = new URLSearchParams({
+        grant_type: 'fb_exchange_token', client_id: process.env.META_APP_ID,
+        client_secret: process.env.META_APP_SECRET, fb_exchange_token: tokData.access_token,
+      });
+      const resLong = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + '/oauth/access_token?' + qs2.toString());
+      const longData = await resLong.json().catch(() => ({}));
+      const accessToken = (resLong.ok && longData.access_token) ? longData.access_token : tokData.access_token;
+      const expiresIn = (resLong.ok && longData.expires_in) ? longData.expires_in : tokData.expires_in;
+      const me = await graphGet('/me', accessToken, { fields: 'id,name' });
+      await storeMetaToken(st.companyId, accessToken, expiresIn, me);
+      // Guarda os tokens das Páginas (para o webhook leadgen e ler leads).
+      try {
+        const pages = await graphGet('/me/accounts', accessToken, { fields: 'id,name,category,access_token', limit: 50 });
+        for (const p of (pages.data || [])) {
+          if (!p.access_token) continue;
+          const existing = (await db.list('meta_page_tokens', { company_id: st.companyId })).find((t) => t.page_id === p.id);
+          if (existing) await db.update('meta_page_tokens', existing.id, { access_token_encrypted: encryptMetaToken(p.access_token), page_name: p.name });
+          else await db.insert('meta_page_tokens', { company_id: st.companyId, page_id: p.id, page_name: p.name, access_token_encrypted: encryptMetaToken(p.access_token) });
+        }
+      } catch (e) { console.error('[meta] listar Páginas falhou:', e.message); }
+      await db.upsert('meta_configs', 'company_id', {
+        company_id: st.companyId, status: 'connected',
+        facebook_user_id: me.id || null, facebook_user_name: me.name || null,
+        connected_at: new Date().toISOString(), oauth_status: 'connected',
+      });
+      await db.audit('client:' + st.companyId, 'ligar_meta_oauth', st.companyId, { facebook_user: me.name || me.id });
+      return back('?meta=connected');
+    } catch (e) {
+      console.error('[meta] callback OAuth falhou:', e.message);
+      return back('?meta=error');
+    }
+  }
+
+  // --- Webhook do Meta (leadgen) — leads em tempo real ----------------------
+  // Verificação: GET com hub.mode=subscribe + hub.verify_token.
+  // Eventos: POST com entry[].changes[] (field=leadgen, value.leadgen_id).
+  // O webhook só traz IDs: o lead é lido com o token da Página e importado.
+  if (pathname === '/webhooks/meta') {
+    if (method === 'GET') {
+      const mode = url.searchParams.get('hub.mode');
+      const token = url.searchParams.get('hub.verify_token');
+      const challenge = url.searchParams.get('hub.challenge');
+      const verifyToken = process.env.META_WEBHOOK_VERIFY_TOKEN;
+      if (!verifyToken) { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('META_WEBHOOK_VERIFY_TOKEN não configurado.'); }
+      if (mode === 'subscribe' && token === verifyToken && challenge) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end(challenge);
+      }
+      res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('Verificação falhou.');
+    }
+    if (method === 'POST') {
+      let body;
+      try { body = await readBody(req); } catch { body = {}; }
+      // Responde 200 rápido (o Meta volta a tentar até 36 h se falhar).
+      res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true }));
+      try {
+        for (const entry of (body.entry || [])) {
+          for (const change of (entry.changes || [])) {
+            if (change.field !== 'leadgen' || !change.value || !change.value.leadgen_id) continue;
+            const pageId = change.value.page_id || entry.id;
+            const pageTokens = await db.list('meta_page_tokens');
+            const pt = pageTokens.find((t) => String(t.page_id) === String(pageId));
+            if (!pt) { console.error('[meta] webhook: sem token da Página', pageId); continue; }
+            let pageToken;
+            try { pageToken = decryptMetaToken(pt.access_token_encrypted); } catch { continue; }
+            const lead = await graphGet('/' + change.value.leadgen_id, pageToken, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id' });
+            const cfg = await db.findOne('meta_configs', { company_id: pt.company_id }).catch(() => null);
+            const mapped = mapMetaLeadFields(lead.field_data, {
+              meta_lead_id: lead.id || change.value.leadgen_id,
+              meta_campaign_id: lead.campaign_id || change.value.campaign_id || null,
+              meta_campaign_name: cfg ? cfg.meta_campaign_name || cfg.form_name || null : null,
+              campaign: cfg ? cfg.meta_campaign_name || null : null,
+              adset: lead.adset_id || change.value.adset_id || null,
+              ad: lead.ad_id || change.value.ad_id || null,
+              lead_date: lead.created_time || null, source: 'meta_ads',
+            });
+            if (!mapped.name && !mapped.phone && !mapped.email) continue;
+            const result = await insertLeadDeduped(pt.company_id, mapped);
+            await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: result.duplicate ? 0 : 1, duplicates: result.duplicate ? 1 : 0, invalid: 0 });
+          }
+        }
+      } catch (e) { console.error('[meta] webhook leadgen falhou:', e.message); }
+      return;
+    }
+    return sendError(res, 404, 'Rota não encontrada.');
   }
 
   // --- Auth -----------------------------------------------------------------
@@ -1035,7 +1435,17 @@ async function handleRequest(req, res) {
     if (pathname === '/api/crm/meta') {
       if (method === 'GET') {
         const cfg = await db.findOne('meta_configs', { company_id: companyId });
-        return sendJson(res, 200, { ok: true, meta: cfg || null });
+        const tok = await getMetaToken(companyId);
+        return sendJson(res, 200, {
+          ok: true,
+          meta: cfg || null,
+          oauth: {
+            configured: metaAppConfigured(),
+            connected: Boolean(tok),
+            facebook_user_name: tok ? (tok.facebook_user_name || null) : null,
+            token_expires_at: tok ? (tok.token_expires_at || null) : null,
+          },
+        });
       }
       if (method === 'PUT') {
         const cfg = await db.upsert('meta_configs', 'company_id', {
@@ -1089,6 +1499,136 @@ async function handleRequest(req, res) {
     // Meta: log de sincronização
     if (method === 'GET' && pathname === '/api/crm/meta/sync-log') {
       return sendJson(res, 200, { ok: true, sync_log: await db.list('meta_sync_log', { company_id: companyId }) });
+    }
+
+    // --- Meta OAuth (cliente) ------------------------------------------------
+    // POST /api/crm/meta/oauth/start — devolve a URL do Facebook (o navegador
+    // não consegue enviar o Bearer token num redirecionamento, por isso o
+    // frontend recebe a URL e navega para ela; o `state` liga o callback à
+    // empresa, expira em 10 min e só pode ser usado uma vez).
+    if (method === 'POST' && pathname === '/api/crm/meta/oauth/start') {
+      if (!metaAppConfigured()) return sendError(res, 503, 'A app do Meta ainda não está configurada pela Worklab (META_APP_ID / META_APP_SECRET). Usa a ligação manual abaixo.');
+      const state = crypto.randomBytes(24).toString('hex');
+      oauthStates.set(state, { companyId, createdAt: Date.now() });
+      const qs = new URLSearchParams({
+        client_id: process.env.META_APP_ID,
+        redirect_uri: metaRedirectUri(),
+        scope: META_SCOPES.join(','),
+        response_type: 'code', state,
+      });
+      return sendJson(res, 200, { ok: true, url: 'https://www.facebook.com/' + META_GRAPH_VERSION + '/dialog/oauth?' + qs.toString() });
+    }
+    // GET /api/crm/meta/oauth/status
+    if (method === 'GET' && pathname === '/api/crm/meta/oauth/status') {
+      const tok = await getMetaToken(companyId);
+      return sendJson(res, 200, {
+        ok: true,
+        configured: metaAppConfigured(),
+        connected: Boolean(tok),
+        facebook_user_name: tok ? (tok.facebook_user_name || null) : null,
+        facebook_user_id: tok ? (tok.facebook_user_id || null) : null,
+        token_expires_at: tok ? (tok.token_expires_at || null) : null,
+        scopes: tok ? (tok.scopes || null) : null,
+      });
+    }
+    // POST /api/crm/meta/oauth/disconnect — apaga os tokens e desliga.
+    if (method === 'POST' && pathname === '/api/crm/meta/oauth/disconnect') {
+      await db.remove('meta_oauth_tokens', companyId).catch(() => {});
+      const pts = await db.list('meta_page_tokens', { company_id: companyId }).catch(() => []);
+      for (const t of pts) await db.remove('meta_page_tokens', t.id).catch(() => {});
+      await db.upsert('meta_configs', 'company_id', { company_id: companyId, status: 'por_ligar', oauth_status: 'disconnected' });
+      await db.audit('client:' + companyId, 'desligar_meta_oauth', companyId, {});
+      return sendJson(res, 200, { ok: true });
+    }
+    // GET /api/crm/meta/oauth/accounts — contas de anúncios + Páginas do Facebook.
+    if (method === 'GET' && pathname === '/api/crm/meta/oauth/accounts') {
+      const tok = await ensureFreshMetaToken(companyId);
+      if (!tok) return sendError(res, 401, 'Facebook não ligado. Clica em "Conectar com o Facebook".');
+      try {
+        const [adAccounts, pages] = await Promise.all([
+          graphGet('/me/adaccounts', tok.access_token, { fields: 'id,name,account_status,currency', limit: 50 }),
+          graphGet('/me/accounts', tok.access_token, { fields: 'id,name,category', limit: 50 }),
+        ]);
+        return sendJson(res, 200, {
+          ok: true,
+          ad_accounts: (adAccounts.data || []).map((a) => ({ id: a.id, name: a.name, account_status: a.account_status, currency: a.currency })),
+          pages: (pages.data || []).map((p) => ({ id: p.id, name: p.name, category: p.category })),
+        });
+      } catch (e) {
+        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
+        return sendError(res, 502, 'Não foi possível ler as contas do Facebook: ' + e.message);
+      }
+    }
+    // GET /api/crm/meta/oauth/forms?page_id=... — formulários de leads da Página.
+    if (method === 'GET' && pathname === '/api/crm/meta/oauth/forms') {
+      const pageId = q.get('page_id');
+      if (!pageId) return sendError(res, 400, 'page_id é obrigatório.');
+      const tok = await ensureFreshMetaToken(companyId);
+      if (!tok) return sendError(res, 401, 'Facebook não ligado. Clica em "Conectar com o Facebook".');
+      try {
+        const data = await graphGet('/' + pageId + '/leadgen_forms', tok.access_token, { fields: 'id,name,status,leads_count,created_time', limit: 50 });
+        return sendJson(res, 200, {
+          ok: true,
+          forms: (data.data || []).map((f) => ({ id: f.id, name: f.name, status: f.status, leads_count: f.leads_count || 0 })),
+        });
+      } catch (e) {
+        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
+        return sendError(res, 502, 'Não foi possível ler os formulários: ' + e.message);
+      }
+    }
+    // POST /api/crm/meta/oauth/select — escolhe conta de anúncios + Página + formulário.
+    if (method === 'POST' && pathname === '/api/crm/meta/oauth/select') {
+      if (!body.ad_account_id || !body.page_id || !body.form_id) return sendError(res, 400, 'Escolhe a conta de anúncios, a Página e o formulário.');
+      const cfg = await db.upsert('meta_configs', 'company_id', {
+        company_id: companyId,
+        ad_account_id: String(body.ad_account_id),
+        page_id: String(body.page_id), page_name: body.page_name || null,
+        form_id: String(body.form_id), form_name: body.form_name || null,
+        status: 'connected', oauth_status: 'connected',
+      });
+      // Inscreve a Página no webhook leadgen (melhor esforço: falha sem
+      // App Review aprovado ou sem subscrição — o sync manual continua).
+      let webhookSubscribed = false;
+      try {
+        const pts = await db.list('meta_page_tokens', { company_id: companyId });
+        const pt = pts.find((t) => String(t.page_id) === String(body.page_id));
+        if (pt) {
+          const pageToken = decryptMetaToken(pt.access_token_encrypted);
+          await graphPost('/' + body.page_id + '/subscribed_apps', pageToken, { subscribed_fields: 'leadgen' });
+          webhookSubscribed = true;
+        }
+      } catch (e) { console.error('[meta] subscrever Página falhou:', e.message); }
+      await db.audit('client:' + companyId, 'escolher_meta_oauth', companyId, { page_id: body.page_id, form_id: body.form_id });
+      return sendJson(res, 200, { ok: true, meta: cfg, webhook_subscribed: webhookSubscribed });
+    }
+    // GET /api/crm/meta/insights — relatório da campanha (ao vivo quando há
+    // token; dados guardados quando não há). Cache de 60 s no servidor.
+    if (method === 'GET' && pathname === '/api/crm/meta/insights') {
+      const cfg = await db.findOne('meta_configs', { company_id: companyId }).catch(() => null);
+      try {
+        const data = await fetchMetaInsights(companyId, cfg, { force: q.get('force') === '1' });
+        return sendJson(res, 200, { ok: true, ...data });
+      } catch (e) {
+        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
+        return sendError(res, 502, 'Não foi possível ler os dados do Meta: ' + e.message);
+      }
+    }
+    // POST /api/crm/meta/sync — atualiza insights + puxa os leads do formulário.
+    if (method === 'POST' && pathname === '/api/crm/meta/sync') {
+      const cfg = await db.findOne('meta_configs', { company_id: companyId }).catch(() => null);
+      const tok = await ensureFreshMetaToken(companyId);
+      let insights = null;
+      try { insights = await fetchMetaInsights(companyId, cfg, { force: true }); } catch (e) {
+        if (e.metaCode === 190) return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
+        return sendError(res, 502, 'Não foi possível ler os dados do Meta: ' + e.message);
+      }
+      let leadSync = { imported: 0, duplicates: 0, invalid: 0, received: 0 };
+      if (tok && cfg && cfg.form_id) {
+        try { leadSync = await syncMetaFormLeads(companyId, cfg, tok); } catch (e) { console.error('[meta] sync de leads falhou:', e.message); }
+      }
+      await db.insert('meta_sync_log', { company_id: companyId, kind: 'sync', received: leadSync.received, imported: leadSync.imported, duplicates: leadSync.duplicates, invalid: leadSync.invalid });
+      if (cfg) await db.update('meta_configs', companyId, { last_sync_at: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, insights, leads: leadSync, synced_at: new Date().toISOString() });
     }
 
     // Relatórios — calculados a partir de campanhas + leads. Nunca inventa valores:
