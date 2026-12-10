@@ -1,0 +1,869 @@
+// server.js — WorkHub público (standalone).
+// Node.js puro (módulo `http` embutido), sem framework. Única dependência: `pg`.
+// Serve os arquivos estáticos de ./public e toda a API em /api/* e /webhook/lead.
+//
+// Segurança (lado do servidor, nunca confiar no cliente):
+//  - Sessões: token aleatório (crypto.randomBytes), guardado com hash sha256, 30 dias.
+//  - Acesso do cliente: email + código, código guardado com hash scrypt por empresa.
+//  - PIN do dono: guardado com hash scrypt; nunca registado em log.
+//  - Isolamento: TODA consulta de cliente filtra por company_id da sessão no servidor.
+//    Pedir outra company_id devolve 403. Cliente nunca alcança /api/owner/*.
+//  - Empresas suspensas/fechadas: login bloqueado, webhook bloqueado, dados não devolvidos.
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const db = require('./db');
+
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SESSION_SECRET = process.env.SESSION_SECRET || 'workhub-dev-secret-mude-em-producao';
+const SEED_DEMO = (process.env.SEED_DEMO || 'true').toLowerCase() !== 'false';
+
+const STAGES = ['novo', 'em_atendimento', 'qualificado', 'proposta_enviada', 'em_negociacao', 'venda_realizada', 'perdido'];
+const COMPANY_STATUSES = ['pending_approval', 'active', 'suspended', 'closed'];
+const SESSION_DAYS = 30;
+
+// ---------------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------------
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  });
+  res.end(body);
+}
+function sendError(res, status, message) { sendJson(res, status, { ok: false, error: message }); }
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk) => { data += chunk; if (data.length > 5 * 1024 * 1024) req.destroy(); });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try { resolve(JSON.parse(data)); } catch { reject(new Error('JSON inválido')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Hash de código/PIN com scrypt: formato "salt:hash" (hex).
+function hashSecret(secret) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(secret), salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+function verifySecret(secret, stored) {
+  if (!stored || !String(secret)) return false;
+  const parts = String(stored).split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expected] = parts;
+  const hash = crypto.scryptSync(String(secret), salt, 64).toString('hex');
+  const a = Buffer.from(hash, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function hashToken(token) { return crypto.createHash('sha256').update(token).digest('hex'); }
+
+async function createSession(scope, companyId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await db.createSession({ token_hash: hashToken(token), scope, company_id: companyId || null, expires_at: expiresAt });
+  return { token, expiresAt };
+}
+
+// Normaliza telefone para comparação/dedupe: só dígitos, tira o 55 inicial
+// (DDI do Brasil) quando houver DDI + DDD + número.
+function normalizePhone(raw) {
+  if (!raw) return '';
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length >= 12 && digits.startsWith('55')) return digits.slice(2);
+  return digits;
+}
+function cleanPhone(raw) { return String(raw || '').replace(/\D/g, ''); }
+
+async function getSession(req) {
+  const header = req.headers.authorization || '';
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  const session = await db.findSession(hashToken(m[1].trim()));
+  if (!session) return null;
+  if (new Date(session.expires_at) < new Date()) { await db.deleteSession(session.token_hash).catch(() => {}); return null; }
+  return session;
+}
+
+// Devolve a empresa da sessão de cliente, ou null se suspensa/fechada/inexistente.
+async function getActiveCompany(session) {
+  if (!session || session.scope !== 'client' || !session.company_id) return null;
+  const company = await db.get('companies', session.company_id);
+  if (!company) return null;
+  if (company.status === 'suspended' || company.status === 'closed') return null;
+  return company;
+}
+
+// Autenticação: devolve { session } ou envia o erro e devolve null.
+async function requireAuth(req, res, scope) {
+  const session = await getSession(req);
+  if (!session) { sendError(res, 401, 'Não autenticado. Faça login.'); return null; }
+  if (scope === 'owner' && session.scope !== 'owner') { sendError(res, 403, 'Acesso restrito ao dono.'); return null; }
+  if (scope === 'client') {
+    if (session.scope !== 'client') { sendError(res, 403, 'Acesso restrito ao cliente.'); return null; }
+    const company = await getActiveCompany(session);
+    if (!company) { sendError(res, 403, 'Empresa suspensa, encerrada ou inexistente.'); return null; }
+    session.company = company;
+  }
+  return session;
+}
+
+// Garante que um company_id pedido pertence à sessão do cliente.
+function checkCompanyScope(session, companyId) {
+  if (!companyId) return true;
+  return session.company_id === companyId;
+}
+
+// Regista um lead respeitando dedupe (meta_lead_id, depois telefone, depois email),
+// sempre dentro da mesma empresa. Devolve { lead } ou { duplicate: true, lead }.
+async function insertLeadDeduped(companyId, lead) {
+  const phoneNorm = normalizePhone(lead.phone);
+  const emailNorm = String(lead.email || '').trim().toLowerCase();
+  const existing = await db.list('leads', { company_id: companyId });
+  for (const row of existing) {
+    if (lead.meta_lead_id && row.meta_lead_id && row.meta_lead_id === lead.meta_lead_id) return { duplicate: true, lead: row };
+    if (phoneNorm && normalizePhone(row.phone) && normalizePhone(row.phone) === phoneNorm) return { duplicate: true, lead: row };
+    if (emailNorm && row.email && String(row.email).trim().toLowerCase() === emailNorm) return { duplicate: true, lead: row };
+  }
+  const created = await db.insert('leads', {
+    company_id: companyId,
+    name: lead.name || '',
+    phone: cleanPhone(lead.phone) || lead.phone || '',
+    email: emailNorm || lead.email || '',
+    company_name: lead.company_name || lead.company || '',
+    stage: 'novo',
+    source: lead.source || 'meta_ads',
+    meta_lead_id: lead.meta_lead_id || null,
+    meta_campaign_id: lead.meta_campaign_id || lead.campaign_id || null,
+    meta_campaign_name: lead.meta_campaign_name || lead.campaign_name || null,
+    campaign: lead.campaign || null,
+    adset: lead.adset || null,
+    ad: lead.ad || null,
+    lead_date: lead.lead_date || null,
+    notes: lead.notes || '',
+    custom_fields: lead.custom_fields || {},
+  });
+  return { duplicate: false, lead: created };
+}
+
+function publicCompany(c) {
+  if (!c) return null;
+  const { ...rest } = c;
+  return rest;
+}
+function publicLead(l) { return l; }
+
+// ---------------------------------------------------------------------------
+// Templates de projeto (tarefas padrão por tipo de serviço)
+// ---------------------------------------------------------------------------
+const PROJECT_TEMPLATES = {
+  trafego: ['Briefing e acesso às contas de anúncios', 'Configurar pixel / API de conversões', 'Definir públicos e segmentação', 'Criar criativos e copies', 'Subir campanhas e revisar', 'Acompanhar primeiros resultados e otimizar', 'Relatório semanal de performance'],
+  social: ['Briefing de conteúdo e tom de voz', 'Planejar calendário do mês', 'Produzir artes e legendas', 'Agendar publicações', 'Responder comentários e mensagens', 'Relatório mensal de engajamento'],
+  landing: ['Briefing e objetivo da página', 'Criar wireframe e copy', 'Desenvolver a landing page', 'Configurar formulário e integrações', 'Testar em mobile e desktop', 'Publicar e acompanhar conversões'],
+  audiovisual: ['Briefing e roteiro', 'Planejar gravação / captação', 'Gravar e captar imagens', 'Editar vídeo', 'Revisar com o cliente', 'Entregar arquivos finais'],
+};
+
+// ---------------------------------------------------------------------------
+// Seed demo (só quando o banco/arquivo está vazio e SEED_DEMO != "false")
+// Nomes claramente fictícios/exemplo. Nenhum dado real de cliente.
+// ---------------------------------------------------------------------------
+async function seedDemoIfEmpty() {
+  if (!SEED_DEMO) return;
+  const companies = await db.list('companies');
+  if (companies.length > 0) return;
+  console.log('[seed] Banco vazio — criando empresas demo...');
+
+  async function makeCompany(name, contactName, email, code) {
+    const company = await db.insert('companies', { name, contact_name: contactName, email, status: 'active' });
+    await db.setCompanyAccess(company.id, { email, code_hash: hashSecret(code), active: true });
+    return company;
+  }
+  async function makeLead(companyId, data) {
+    return db.insert('leads', {
+      company_id: companyId, stage: 'novo', source: 'manual',
+      custom_fields: {}, ...data,
+    });
+  }
+  const demoNames = {
+    imoveis: ['Mariana Lopes', 'Rafael Duarte', 'Camila Ferreira', 'Bruno Almeida', 'Patrícia Ramos', 'Diego Cardoso', 'Fernanda Rocha', 'Lucas Teixeira', 'Beatriz Nogueira'],
+    petshop: ['Ana Souza', 'Carlos Mendes', 'Juliana Castro', 'Pedro Henrique', 'Larissa Vieira', 'Thiago Barbosa', 'Renata Pinto', 'Gabriel Freitas', 'Sofia Martins'],
+    turismo: ['Helena Prado', 'Otávio Lins', 'Marina Lopes', 'Caio Ribeiro', 'Débora Farias', 'Igor Sales', 'Natália Cunha', 'Vitor Azevedo'],
+  };
+  const demoStages = ['novo', 'novo', 'em_atendimento', 'qualificado', 'proposta_enviada', 'em_negociacao', 'venda_realizada', 'perdido', 'em_atendimento'];
+
+  // 1) Horizonte Imóveis — Demo
+  const imoveis = await makeCompany('Horizonte Imóveis — Demo', 'Demo Imóveis', 'demo@worklab.com.br', 'demo1234');
+  for (let i = 0; i < 9; i++) {
+    await makeLead(imoveis.id, {
+      name: demoNames.imoveis[i], phone: `1198000000${i}`, email: `lead${i + 1}@exemplo.com`,
+      stage: demoStages[i], source: i < 5 ? 'meta_ads' : 'manual',
+      campaign: 'Captação Imóveis — Demo', notes: 'Lead de demonstração.',
+    });
+  }
+  await db.insert('meta_campaigns', { company_id: imoveis.id, name: 'Captação Imóveis — Demo', spend: 250, impressions: 12000, clicks: 320, leads_count: 5, start_date: '2026-12-01', end_date: '2026-12-31' });
+  for (let i = 0; i < 6; i++) {
+    const leads = await db.list('leads', { company_id: imoveis.id });
+    await db.insert('followups', { company_id: imoveis.id, lead_id: leads[i % leads.length].id, title: `Retornar contato — ${demoNames.imoveis[i]}`, due_at: new Date(Date.now() + (i + 1) * 86400000).toISOString(), done: false });
+  }
+  await db.insert('team_members', { company_id: imoveis.id, name: 'Ana Corretora (demo)', role: 'Corretora', email: 'ana@exemplo.com' });
+  await db.insert('team_members', { company_id: imoveis.id, name: 'Bruno Vendas (demo)', role: 'Vendas', email: 'bruno@exemplo.com' });
+  const conv = await db.insert('whatsapp_conversations', { company_id: imoveis.id, contact_name: demoNames.imoveis[0], phone: '11980000000' });
+  await db.insert('whatsapp_messages', { conversation_id: conv.id, direction: 'in', body: 'Olá! Vi o anúncio e quero saber mais sobre os imóveis. (mensagem de demonstração)' });
+  await db.insert('whatsapp_messages', { conversation_id: conv.id, direction: 'out', body: 'Olá! Claro, vou te enviar as opções disponíveis. (resposta de demonstração)' });
+
+  // 2) Patas & Pelos Pet Shop — Demo
+  const pet = await makeCompany('Patas & Pelos Pet Shop — Demo', 'Demo Pet Shop', 'petshop@demo.worklab.com.br', 'petshop1234');
+  const petFields = [
+    ['pet_name', 'Nome do pet', 'text'], ['pet_species', 'Espécie', 'text'],
+    ['pet_breed', 'Raça', 'text'], ['pet_age', 'Idade do pet', 'text'], ['pet_service', 'Serviço', 'text'],
+  ];
+  for (const [key, label, type] of petFields) await db.insert('custom_fields', { company_id: pet.id, key, label, type });
+  const petNames = ['Thor', 'Mel', 'Bob', 'Luna', 'Max', 'Nina', 'Rex', 'Bella', 'Simba'];
+  for (let i = 0; i < 9; i++) {
+    await makeLead(pet.id, {
+      name: demoNames.petshop[i], phone: `1198100000${i}`, email: `pet${i + 1}@exemplo.com`,
+      stage: demoStages[i], source: 'manual',
+      custom_fields: { pet_name: petNames[i], pet_species: i % 2 ? 'Gato' : 'Cão', pet_breed: 'SRD', pet_age: `${1 + (i % 8)} anos`, pet_service: i % 2 ? 'Banho e tosa' : 'Consulta' },
+    });
+  }
+
+  // 3) Rota Livre Viagens — Demo
+  const tur = await makeCompany('Rota Livre Viagens — Demo', 'Demo Viagens', 'turismo@demo.worklab.com.br', 'turismo1234');
+  const turFields = [
+    ['destination', 'Destino', 'text'], ['travel_date', 'Data da viagem', 'date'], ['travelers', 'Número de viajantes', 'number'],
+  ];
+  for (const [key, label, type] of turFields) await db.insert('custom_fields', { company_id: tur.id, key, label, type });
+  const destinations = ['Porto Seguro', 'Gramado', 'Natal', 'Florianópolis', 'Rio de Janeiro', 'Salvador', 'Fortaleza', 'Foz do Iguaçu'];
+  for (let i = 0; i < 8; i++) {
+    await makeLead(tur.id, {
+      name: demoNames.turismo[i], phone: `1198200000${i}`, email: `viagem${i + 1}@exemplo.com`,
+      stage: demoStages[i], source: i < 4 ? 'meta_ads' : 'manual',
+      custom_fields: { destination: destinations[i], travel_date: `2027-0${1 + (i % 6)}-15`, travelers: String(2 + (i % 3)) },
+    });
+  }
+  console.log('[seed] Empresas demo criadas: Horizonte Imóveis, Patas & Pelos Pet Shop, Rota Livre Viagens.');
+}
+
+// ---------------------------------------------------------------------------
+// Roteamento da API
+// ---------------------------------------------------------------------------
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+
+function serveStatic(req, res, pathname) {
+  let filePath = path.join(PUBLIC_DIR, decodeURIComponent(pathname));
+  if (!filePath.startsWith(PUBLIC_DIR)) return sendError(res, 403, 'Acesso negado.');
+  if (pathname === '/' || pathname === '') filePath = path.join(PUBLIC_DIR, 'index.html');
+  fs.readFile(filePath, (err, data) => {
+    if (err) {
+      if (pathname.startsWith('/api/') || pathname.startsWith('/webhook/')) return sendError(res, 404, 'Rota não encontrada.');
+      return sendError(res, 404, 'Arquivo não encontrado.');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    res.end(data);
+  });
+}
+
+async function handleRequest(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const pathname = url.pathname;
+  const method = req.method;
+  const parts = pathname.split('/').filter(Boolean); // ex.: ['api','crm','leads','123']
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS' });
+    return res.end();
+  }
+
+  // --- Saúde (pública) -----------------------------------------------------
+  if (method === 'GET' && pathname === '/health') return sendJson(res, 200, { ok: true });
+
+  // --- Webhook de leads do Meta (público, protegido por segredo) ------------
+  if (method === 'POST' && pathname === '/webhook/lead') {
+    const secret = process.env.WEBHOOK_SECRET;
+    if (!secret) return sendError(res, 503, 'Webhook indisponível: WEBHOOK_SECRET não configurado no servidor.');
+    const provided = req.headers['x-webhook-secret'] || url.searchParams.get('secret');
+    if (provided !== secret) return sendError(res, 401, 'Segredo do webhook inválido.');
+    let body;
+    try { body = await readBody(req); } catch (e) { return sendError(res, 400, e.message); }
+    const companyId = body.company_id;
+    if (!companyId) return sendError(res, 400, 'company_id é obrigatório.');
+    const company = await db.get('companies', companyId);
+    if (!company) return sendError(res, 404, 'Empresa não encontrada.');
+    if (company.status === 'suspended' || company.status === 'closed') {
+      return sendError(res, 403, 'Empresa suspensa ou encerrada: leads não são aceites.');
+    }
+    const fields = body.fields || {};
+    const leadData = {
+      name: fields.full_name || fields.name || '',
+      phone: fields.phone_number || fields.phone || '',
+      email: fields.email || '',
+      company_name: fields.company_name || fields.company || '',
+      meta_lead_id: body.meta_lead_id || null,
+      campaign: body.campaign || null, adset: body.adset || null, ad: body.ad || null,
+      lead_date: body.lead_date || null,
+      meta_campaign_id: body.campaign_id || null,
+      meta_campaign_name: body.campaign_name || null,
+      source: 'meta_ads',
+      custom_fields: Object.fromEntries(Object.entries(fields).filter(([k]) => !['full_name', 'name', 'phone_number', 'phone', 'email', 'company_name', 'company'].includes(k))),
+    };
+    if (!leadData.name && !leadData.phone && !leadData.email) {
+      await db.insert('meta_sync_log', { company_id: companyId, kind: 'webhook', received: 1, imported: 0, duplicates: 0, invalid: 1 });
+      return sendError(res, 400, 'Lead inválido: sem nome, telefone ou email.');
+    }
+    const result = await insertLeadDeduped(companyId, leadData);
+    await db.insert('meta_sync_log', { company_id: companyId, kind: 'webhook', received: 1, imported: result.duplicate ? 0 : 1, duplicates: result.duplicate ? 1 : 0, invalid: 0 });
+    if (result.duplicate) return sendJson(res, 201, { ok: true, duplicado: true, imported: false });
+    return sendJson(res, 201, { ok: true, imported: true, lead_id: result.lead.id });
+  }
+
+  // --- Auth -----------------------------------------------------------------
+  if (pathname.startsWith('/api/auth/')) {
+    if (method === 'POST' && pathname === '/api/auth/client') {
+      let body; try { body = await readBody(req); } catch (e) { return sendError(res, 400, e.message); }
+      const email = String(body.email || '').trim().toLowerCase();
+      const code = String(body.code || '');
+      if (!email || !code) return sendError(res, 400, 'Email e código são obrigatórios.');
+      const companies = await db.list('companies');
+      const company = companies.find((c) => String(c.email || '').trim().toLowerCase() === email);
+      if (!company) return sendError(res, 401, 'Email ou código inválidos.');
+      if (company.status === 'suspended' || company.status === 'closed') return sendError(res, 403, 'Empresa suspensa ou encerrada.');
+      const access = await db.getCompanyAccess(company.id);
+      if (!access || !access.active || String(access.email || '').trim().toLowerCase() !== email) return sendError(res, 401, 'Email ou código inválidos.');
+      if (!verifySecret(code, access.code_hash)) return sendError(res, 401, 'Email ou código inválidos.');
+      const { token, expiresAt } = await createSession('client', company.id);
+      await db.audit('client:' + company.id, 'login_cliente', company.id, {});
+      return sendJson(res, 200, { ok: true, token, expires_at: expiresAt, scope: 'client', company: publicCompany(company) });
+    }
+    if (method === 'POST' && pathname === '/api/auth/owner') {
+      let body; try { body = await readBody(req); } catch (e) { return sendError(res, 400, e.message); }
+      const pin = String(body.pin || '');
+      const pinHash = await db.getOwnerPinHash();
+      if (!pinHash) return sendError(res, 503, 'PIN do dono ainda não configurado no servidor.');
+      if (!verifySecret(pin, pinHash)) return sendError(res, 401, 'PIN inválido.');
+      const { token, expiresAt } = await createSession('owner', null);
+      await db.audit('owner', 'login_dono', null, {});
+      return sendJson(res, 200, { ok: true, token, expires_at: expiresAt, scope: 'owner' });
+    }
+    if (method === 'GET' && pathname === '/api/auth/me') {
+      const session = await getSession(req);
+      if (!session) return sendError(res, 401, 'Não autenticado.');
+      if (session.scope === 'owner') return sendJson(res, 200, { ok: true, scope: 'owner' });
+      const company = await getActiveCompany(session);
+      if (!company) return sendError(res, 403, 'Empresa suspensa, encerrada ou inexistente.');
+      return sendJson(res, 200, { ok: true, scope: 'client', company: publicCompany(company) });
+    }
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      const session = await getSession(req);
+      if (session) await db.deleteSession(session.token_hash);
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendError(res, 404, 'Rota de autenticação não encontrada.');
+  }
+
+  // --- Dono (/api/owner/*) ---------------------------------------------------
+  if (pathname.startsWith('/api/owner/')) {
+    const session = await requireAuth(req, res, 'owner');
+    if (!session) return;
+    let body = {};
+    if (['POST', 'PUT', 'DELETE'].includes(method)) { try { body = await readBody(req); } catch (e) { return sendError(res, 400, e.message); } }
+
+    // GET /api/owner/overview
+    if (method === 'GET' && pathname === '/api/owner/overview') {
+      const companies = await db.list('companies');
+      const leads = await db.list('leads');
+      const contracts = await db.list('contracts');
+      const finance = await db.list('finance_entries');
+      const activeContracts = contracts.filter((c) => c.status === 'active');
+      const recurringRevenueCents = activeContracts.reduce((s, c) => s + (Number(c.value_cents) || 0), 0);
+      const receivablesOpenCents = finance.filter((f) => f.kind === 'receivable' && !f.paid).reduce((s, f) => s + (Number(f.amount_cents) || 0), 0);
+      const won = leads.filter((l) => l.stage === 'venda_realizada').length;
+      return sendJson(res, 200, {
+        ok: true,
+        companies: companies.length,
+        companies_by_status: COMPANY_STATUSES.reduce((o, s) => ({ ...o, [s]: companies.filter((c) => c.status === s).length }), {}),
+        leads: leads.length,
+        recurring_revenue_cents: recurringRevenueCents,
+        receivables_open_cents: receivablesOpenCents,
+        won_sales: won,
+      });
+    }
+    // GET/POST /api/owner/finance
+    if (pathname === '/api/owner/finance') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, finance: await db.list('finance_entries') });
+      if (method === 'POST') {
+        if (!body.description || body.amount_cents === undefined) return sendError(res, 400, 'description e amount_cents são obrigatórios.');
+        if (body.kind && !['receivable', 'payable'].includes(body.kind)) return sendError(res, 400, 'kind deve ser receivable ou payable.');
+        const entry = await db.insert('finance_entries', { company_id: body.company_id || null, kind: body.kind || 'receivable', description: body.description, amount_cents: Number(body.amount_cents), due_date: body.due_date || null, paid: Boolean(body.paid) });
+        await db.audit('owner', 'criar_financeiro', body.company_id || null, { id: entry.id });
+        return sendJson(res, 201, { ok: true, finance: entry });
+      }
+    }
+    // GET/POST /api/owner/contracts
+    if (pathname === '/api/owner/contracts') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, contracts: await db.list('contracts') });
+      if (method === 'POST') {
+        if (!body.title || body.value_cents === undefined) return sendError(res, 400, 'title e value_cents são obrigatórios.');
+        const contract = await db.insert('contracts', { company_id: body.company_id || null, title: body.title, value_cents: Number(body.value_cents), months: body.months ? Number(body.months) : null, status: body.status || 'active' });
+        await db.audit('owner', 'criar_contrato', body.company_id || null, { id: contract.id });
+        return sendJson(res, 201, { ok: true, contract });
+      }
+    }
+    // GET /api/owner/audit
+    if (method === 'GET' && pathname === '/api/owner/audit') {
+      const rows = await db.list('audit_log');
+      return sendJson(res, 200, { ok: true, audit: rows.slice(0, 200) });
+    }
+    // POST /api/owner/companies/:id/access
+    if (method === 'POST' && parts.length === 5 && parts[2] === 'companies' && parts[4] === 'access') {
+      const companyId = parts[3];
+      const company = await db.get('companies', companyId);
+      if (!company) return sendError(res, 404, 'Empresa não encontrada.');
+      if (!body.email || !body.code) return sendError(res, 400, 'email e code são obrigatórios.');
+      await db.setCompanyAccess(companyId, { email: String(body.email).trim().toLowerCase(), code_hash: hashSecret(body.code), active: body.active !== false });
+      await db.audit('owner', 'definir_acesso_empresa', companyId, { email: body.email });
+      return sendJson(res, 200, { ok: true, message: 'Código de acesso definido.' });
+    }
+    // /api/owner/companies (lista e criação)
+    if (pathname === '/api/owner/companies') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, companies: await db.list('companies') });
+      if (method === 'POST') {
+        if (!body.name) return sendError(res, 400, 'name é obrigatório.');
+        const company = await db.insert('companies', { name: body.name, contact_name: body.contact_name || '', email: body.email || '', status: COMPANY_STATUSES.includes(body.status) ? body.status : 'pending_approval' });
+        if (body.email && body.code) await db.setCompanyAccess(company.id, { email: String(body.email).trim().toLowerCase(), code_hash: hashSecret(body.code), active: true });
+        await db.audit('owner', 'criar_empresa', company.id, { name: company.name });
+        return sendJson(res, 201, { ok: true, company: publicCompany(company) });
+      }
+    }
+    // /api/owner/companies/:id
+    if (parts.length === 4 && parts[2] === 'companies') {
+      const companyId = parts[3];
+      const company = await db.get('companies', companyId);
+      if (!company) return sendError(res, 404, 'Empresa não encontrada.');
+      if (method === 'GET') return sendJson(res, 200, { ok: true, company: publicCompany(company) });
+      if (method === 'PUT') {
+        const patch = {};
+        if (body.name !== undefined) patch.name = body.name;
+        if (body.contact_name !== undefined) patch.contact_name = body.contact_name;
+        if (body.email !== undefined) patch.email = body.email;
+        if (body.status !== undefined) {
+          if (!COMPANY_STATUSES.includes(body.status)) return sendError(res, 400, 'status inválido.');
+          patch.status = body.status;
+        }
+        const updated = await db.update('companies', companyId, patch);
+        await db.audit('owner', 'atualizar_empresa', companyId, patch);
+        return sendJson(res, 200, { ok: true, company: publicCompany(updated) });
+      }
+      if (method === 'DELETE') {
+        await db.remove('companies', companyId);
+        await db.audit('owner', 'remover_empresa', companyId, {});
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    return sendError(res, 404, 'Rota do dono não encontrada.');
+  }
+
+  // --- Cliente (/api/crm/*) ---------------------------------------------------
+  if (pathname.startsWith('/api/crm/')) {
+    const session = await requireAuth(req, res, 'client');
+    if (!session) return;
+    const companyId = session.company_id;
+    let body = {};
+    if (['POST', 'PUT', 'DELETE'].includes(method)) { try { body = await readBody(req); } catch (e) { return sendError(res, 400, e.message); } }
+    // Se o cliente tentar indicar outra empresa, bloqueia.
+    if (body.company_id && !checkCompanyScope(session, body.company_id)) return sendError(res, 403, 'Não pode aceder a dados de outra empresa.');
+    const q = url.searchParams;
+
+    // GET /api/crm/dashboard
+    if (method === 'GET' && pathname === '/api/crm/dashboard') {
+      const leads = await db.list('leads', { company_id: companyId });
+      const followups = await db.list('followups', { company_id: companyId });
+      const countsByStage = STAGES.reduce((o, s) => ({ ...o, [s]: leads.filter((l) => l.stage === s).length }), {});
+      const now = new Date().toISOString();
+      return sendJson(res, 200, {
+        ok: true, company: publicCompany(session.company),
+        counts_by_stage: countsByStage, total_leads: leads.length,
+        recent_leads: leads.slice(0, 10),
+        followups_due: followups.filter((f) => !f.done && (!f.due_at || f.due_at <= now)).slice(0, 10),
+        followups_open: followups.filter((f) => !f.done).length,
+      });
+    }
+
+    // GET /api/crm/company (próprios dados) / PUT
+    if (pathname === '/api/crm/company') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, company: publicCompany(session.company) });
+      if (method === 'PUT') {
+        const patch = {};
+        if (body.name !== undefined) patch.name = body.name;
+        if (body.contact_name !== undefined) patch.contact_name = body.contact_name;
+        // O cliente não muda o próprio email de acesso nem o status aqui.
+        const updated = await db.update('companies', companyId, patch);
+        return sendJson(res, 200, { ok: true, company: publicCompany(updated) });
+      }
+    }
+
+    // Leads: GET/POST /api/crm/leads ; GET/PUT/DELETE /api/crm/leads/:id ; POST stage
+    if (pathname === '/api/crm/leads') {
+      if (method === 'GET') {
+        let leads = await db.list('leads', { company_id: companyId });
+        if (q.get('stage')) leads = leads.filter((l) => l.stage === q.get('stage'));
+        if (q.get('source')) leads = leads.filter((l) => l.source === q.get('source'));
+        return sendJson(res, 200, { ok: true, leads });
+      }
+      if (method === 'POST') {
+        if (!body.name && !body.phone && !body.email) return sendError(res, 400, 'Informe ao menos nome, telefone ou email.');
+        if (body.stage && !STAGES.includes(body.stage)) return sendError(res, 400, 'stage inválido.');
+        const lead = await db.insert('leads', {
+          company_id: companyId, name: body.name || '', phone: cleanPhone(body.phone) || body.phone || '',
+          email: String(body.email || '').trim().toLowerCase(), company_name: body.company_name || body.company || '',
+          stage: body.stage || 'novo', source: body.source || 'manual',
+          meta_lead_id: body.meta_lead_id || null, meta_campaign_id: body.meta_campaign_id || null,
+          meta_campaign_name: body.meta_campaign_name || null, campaign: body.campaign || null,
+          adset: body.adset || null, ad: body.ad || null, lead_date: body.lead_date || null,
+          notes: body.notes || '', custom_fields: body.custom_fields || {},
+        });
+        return sendJson(res, 201, { ok: true, lead });
+      }
+    }
+    if (parts.length >= 4 && parts[2] === 'leads' && parts[3]) {
+      const leadId = parts[3];
+      const lead = await db.get('leads', leadId);
+      if (!lead || lead.company_id !== companyId) return sendError(res, 404, 'Lead não encontrado.');
+      if (method === 'POST' && parts[4] === 'stage') {
+        if (!STAGES.includes(body.stage)) return sendError(res, 400, 'stage inválido.');
+        const updated = await db.update('leads', leadId, { stage: body.stage });
+        return sendJson(res, 200, { ok: true, lead: updated });
+      }
+      if (method === 'GET' && parts.length === 4) return sendJson(res, 200, { ok: true, lead });
+      if (method === 'PUT' && parts.length === 4) {
+        const patch = {};
+        for (const f of ['name', 'phone', 'email', 'company_name', 'stage', 'source', 'campaign', 'adset', 'ad', 'lead_date', 'notes', 'custom_fields', 'meta_lead_id', 'meta_campaign_id', 'meta_campaign_name']) {
+          if (body[f] !== undefined) patch[f] = body[f];
+        }
+        if (patch.stage && !STAGES.includes(patch.stage)) return sendError(res, 400, 'stage inválido.');
+        if (patch.phone) patch.phone = cleanPhone(patch.phone);
+        const updated = await db.update('leads', leadId, patch);
+        return sendJson(res, 200, { ok: true, lead: updated });
+      }
+      if (method === 'DELETE' && parts.length === 4) {
+        await db.remove('leads', leadId);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+
+    // Follow-ups
+    if (pathname === '/api/crm/followups') {
+      if (method === 'GET') {
+        let rows = await db.list('followups', { company_id: companyId });
+        if (q.get('lead_id')) rows = rows.filter((f) => f.lead_id === q.get('lead_id'));
+        return sendJson(res, 200, { ok: true, followups: rows });
+      }
+      if (method === 'POST') {
+        if (!body.title) return sendError(res, 400, 'title é obrigatório.');
+        if (body.lead_id) {
+          const lead = await db.get('leads', body.lead_id);
+          if (!lead || lead.company_id !== companyId) return sendError(res, 404, 'Lead não encontrado.');
+        }
+        const fu = await db.insert('followups', { company_id: companyId, lead_id: body.lead_id || null, title: body.title, due_at: body.due_at || null, done: false });
+        return sendJson(res, 201, { ok: true, followup: fu });
+      }
+    }
+    if (method === 'POST' && parts.length === 5 && parts[2] === 'followups' && parts[4] === 'done') {
+      const fu = await db.get('followups', parts[3]);
+      if (!fu || fu.company_id !== companyId) return sendError(res, 404, 'Follow-up não encontrado.');
+      const updated = await db.update('followups', parts[3], { done: true });
+      return sendJson(res, 200, { ok: true, followup: updated });
+    }
+
+    // Equipa
+    if (pathname === '/api/crm/team') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, team: await db.list('team_members', { company_id: companyId }) });
+      if (method === 'POST') {
+        if (!body.name) return sendError(res, 400, 'name é obrigatório.');
+        const member = await db.insert('team_members', { company_id: companyId, name: body.name, role: body.role || '', email: body.email || '' });
+        return sendJson(res, 201, { ok: true, member });
+      }
+    }
+
+    // Campos personalizados
+    if (pathname === '/api/crm/custom-fields') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, custom_fields: await db.list('custom_fields', { company_id: companyId }) });
+      if (method === 'POST') {
+        if (!body.key || !body.label) return sendError(res, 400, 'key e label são obrigatórios.');
+        const field = await db.insert('custom_fields', { company_id: companyId, key: body.key, label: body.label, type: body.type || 'text' });
+        return sendJson(res, 201, { ok: true, custom_field: field });
+      }
+    }
+    if (method === 'DELETE' && parts.length === 4 && parts[2] === 'custom-fields') {
+      const field = await db.get('custom_fields', parts[3]);
+      if (!field || field.company_id !== companyId) return sendError(res, 404, 'Campo não encontrado.');
+      await db.remove('custom_fields', parts[3]);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Meta: config
+    if (pathname === '/api/crm/meta') {
+      if (method === 'GET') {
+        const cfg = await db.findOne('meta_configs', { company_id: companyId });
+        return sendJson(res, 200, { ok: true, meta: cfg || null });
+      }
+      if (method === 'PUT') {
+        const cfg = await db.upsert('meta_configs', 'company_id', {
+          company_id: companyId,
+          ad_account_id: body.ad_account_id ?? null, page_name: body.page_name ?? null,
+          page_id: body.page_id ?? null, form_name: body.form_name ?? null, form_id: body.form_id ?? null,
+          field_mapping: body.field_mapping || {}, status: body.status || 'connected',
+          last_sync_at: body.last_sync_at ?? null,
+        });
+        return sendJson(res, 200, { ok: true, meta: cfg });
+      }
+    }
+    // Meta: campanhas
+    if (pathname === '/api/crm/meta/campaigns') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, campaigns: await db.list('meta_campaigns', { company_id: companyId }) });
+      if (method === 'POST') {
+        if (!body.name) return sendError(res, 400, 'name é obrigatório.');
+        const camp = await db.insert('meta_campaigns', {
+          company_id: companyId, name: body.name,
+          spend: Number(body.spend || 0), impressions: Number(body.impressions || 0),
+          clicks: Number(body.clicks || 0), leads_count: Number(body.leads_count || 0),
+          start_date: body.start_date || null, end_date: body.end_date || null,
+        });
+        return sendJson(res, 201, { ok: true, campaign: camp });
+      }
+    }
+    // Meta: importação (estilo CSV)
+    if (method === 'POST' && pathname === '/api/crm/meta/import') {
+      const rows = Array.isArray(body.rows) ? body.rows : [];
+      let imported = 0, duplicates = 0, invalid = 0;
+      for (const row of rows) {
+        const name = row.name || row.full_name || '';
+        const phone = row.phone || row.phone_number || '';
+        const email = row.email || '';
+        if (!name && !phone && !email) { invalid++; continue; }
+        const result = await insertLeadDeduped(companyId, {
+          name, phone, email, company_name: row.company || row.company_name || '',
+          meta_lead_id: row.meta_lead_id || null, campaign: row.campaign || null,
+          adset: row.adset || null, ad: row.ad || null, lead_date: row.lead_date || null,
+          meta_campaign_id: row.campaign_id || null, meta_campaign_name: row.campaign_name || null,
+          source: 'meta_ads', custom_fields: row.custom_fields || {},
+        });
+        if (result.duplicate) duplicates++; else imported++;
+      }
+      await db.insert('meta_sync_log', { company_id: companyId, kind: 'import', received: rows.length, imported, duplicates, invalid });
+      // Atualiza last_sync_at da config, se existir.
+      const cfg = await db.findOne('meta_configs', { company_id: companyId });
+      if (cfg) await db.update('meta_configs', companyId, { last_sync_at: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, imported, duplicates, invalid, received: rows.length });
+    }
+    // Meta: log de sincronização
+    if (method === 'GET' && pathname === '/api/crm/meta/sync-log') {
+      return sendJson(res, 200, { ok: true, sync_log: await db.list('meta_sync_log', { company_id: companyId }) });
+    }
+
+    // Relatórios — calculados a partir de campanhas + leads. Nunca inventa valores:
+    // sem dados, devolve null (o frontend mostra "—").
+    if (method === 'GET' && pathname === '/api/crm/reports') {
+      const campaignFilter = q.get('campaign') || '';
+      const from = q.get('from') || '';
+      const to = q.get('to') || '';
+      let campaigns = await db.list('meta_campaigns', { company_id: companyId });
+      let leads = await db.list('leads', { company_id: companyId });
+      if (campaignFilter) {
+        campaigns = campaigns.filter((c) => c.name === campaignFilter || c.id === campaignFilter);
+        leads = leads.filter((l) => (l.campaign || l.meta_campaign_name) === campaignFilter);
+      }
+      if (from) leads = leads.filter((l) => !l.lead_date || l.lead_date >= from);
+      if (to) leads = leads.filter((l) => !l.lead_date || l.lead_date <= to);
+      const spend = campaigns.reduce((s, c) => s + (Number(c.spend) || 0), 0);
+      const impressions = campaigns.reduce((s, c) => s + (Number(c.impressions) || 0), 0);
+      const clicks = campaigns.reduce((s, c) => s + (Number(c.clicks) || 0), 0);
+      const metaLeads = leads.filter((l) => l.source === 'meta_ads');
+      const leadsCount = metaLeads.length;
+      const contacted = metaLeads.filter((l) => l.stage !== 'novo').length;
+      const won = metaLeads.filter((l) => l.stage === 'venda_realizada').length;
+      const hasSpend = campaigns.length > 0 && spend > 0;
+      return sendJson(res, 200, {
+        ok: true,
+        spend: hasSpend ? spend : null,
+        impressions: impressions > 0 ? impressions : null,
+        clicks: clicks > 0 ? clicks : null,
+        leads: leadsCount,
+        cpm: impressions > 0 && hasSpend ? (spend / impressions) * 1000 : null,
+        ctr: impressions > 0 && clicks > 0 ? (clicks / impressions) * 100 : null,
+        cost_per_lead: leadsCount > 0 && hasSpend ? spend / leadsCount : null,
+        contacted,
+        won_sales: won,
+        won_sales_value_cents: null, // leads não têm valor de venda registado — nunca inventar
+        roas: null, // sem valor de vendas e sem receita, o ROAS não pode ser calculado
+      });
+    }
+
+    // WhatsApp — inbox/histórico/respostas rápidas/config. Sem envio oficial:
+    // mensagens "out" são apenas registo/histórico; o contato real é pelo link wa.me.
+    if (pathname === '/api/crm/whatsapp/conversations') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, conversations: await db.list('whatsapp_conversations', { company_id: companyId }) });
+      if (method === 'POST') {
+        if (!body.phone && !body.contact_name) return sendError(res, 400, 'Informe phone ou contact_name.');
+        if (body.lead_id) {
+          const lead = await db.get('leads', body.lead_id);
+          if (!lead || lead.company_id !== companyId) return sendError(res, 404, 'Lead não encontrado.');
+        }
+        const conv = await db.insert('whatsapp_conversations', { company_id: companyId, lead_id: body.lead_id || null, contact_name: body.contact_name || '', phone: cleanPhone(body.phone) || body.phone || '' });
+        return sendJson(res, 201, { ok: true, conversation: conv });
+      }
+    }
+    if (parts.length >= 5 && parts[2] === 'whatsapp' && parts[3] === 'conversations' && parts[5] === 'messages') {
+      const convId = parts[4];
+      const conv = await db.get('whatsapp_conversations', convId);
+      if (!conv || conv.company_id !== companyId) return sendError(res, 404, 'Conversa não encontrada.');
+      if (method === 'GET') {
+        const msgs = await db.list('whatsapp_messages', { conversation_id: convId });
+        return sendJson(res, 200, { ok: true, messages: msgs.reverse() });
+      }
+      if (method === 'POST') {
+        if (!body.body) return sendError(res, 400, 'body é obrigatório.');
+        if (body.direction && !['in', 'out', 'note'].includes(body.direction)) return sendError(res, 400, 'direction inválido.');
+        const msg = await db.insert('whatsapp_messages', { conversation_id: convId, direction: body.direction || 'out', body: body.body });
+        return sendJson(res, 201, { ok: true, message: msg });
+      }
+    }
+    if (pathname === '/api/crm/whatsapp/quick-replies') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, quick_replies: await db.list('whatsapp_quick_replies', { company_id: companyId }) });
+      if (method === 'POST') {
+        if (!body.title || !body.body) return sendError(res, 400, 'title e body são obrigatórios.');
+        const qr = await db.insert('whatsapp_quick_replies', { company_id: companyId, title: body.title, body: body.body });
+        return sendJson(res, 201, { ok: true, quick_reply: qr });
+      }
+    }
+    if (method === 'DELETE' && parts.length === 5 && parts[2] === 'whatsapp' && parts[3] === 'quick-replies') {
+      const qr = await db.get('whatsapp_quick_replies', parts[4]);
+      if (!qr || qr.company_id !== companyId) return sendError(res, 404, 'Resposta rápida não encontrada.');
+      await db.remove('whatsapp_quick_replies', parts[4]);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/crm/whatsapp/settings') {
+      if (method === 'GET') {
+        const settings = await db.findOne('whatsapp_settings', { company_id: companyId });
+        return sendJson(res, 200, { ok: true, settings: settings || null });
+      }
+      if (method === 'PUT') {
+        const settings = await db.upsert('whatsapp_settings', 'company_id', {
+          company_id: companyId, phone_number: body.phone_number ?? null,
+          waba_id: body.waba_id ?? null, phone_number_id: body.phone_number_id ?? null,
+          status: body.status || 'link_only',
+        });
+        return sendJson(res, 200, { ok: true, settings });
+      }
+    }
+
+    // Projetos e tarefas
+    if (pathname === '/api/crm/projects') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, projects: await db.list('projects') .then((all) => all.filter((p) => p.company_id === companyId || p.company_id === null)) });
+      if (method === 'POST') {
+        if (!body.title) return sendError(res, 400, 'title é obrigatório.');
+        if (body.company_id && body.company_id !== companyId) return sendError(res, 403, 'Não pode criar projeto para outra empresa.');
+        if (body.contract_id) {
+          const contract = await db.get('contracts', body.contract_id);
+          if (contract && contract.company_id && contract.company_id !== companyId) return sendError(res, 403, 'Contrato de outra empresa.');
+        }
+        const project = await db.insert('projects', { title: body.title, company_id: body.company_id || companyId, contract_id: body.contract_id || null, status: body.status || 'active' });
+        return sendJson(res, 201, { ok: true, project });
+      }
+    }
+    if (parts.length >= 4 && parts[2] === 'projects' && parts[3]) {
+      const projectId = parts[3];
+      const project = await db.get('projects', projectId);
+      if (!project || (project.company_id !== companyId && project.company_id !== null)) return sendError(res, 404, 'Projeto não encontrado.');
+      if (pathname === `/api/crm/projects/${projectId}/tasks`) {
+        if (method === 'GET') return sendJson(res, 200, { ok: true, tasks: await db.list('tasks', { project_id: projectId }) });
+        if (method === 'POST') {
+          if (!body.title) return sendError(res, 400, 'title é obrigatório.');
+          const task = await db.insert('tasks', { project_id: projectId, title: body.title, status: body.status || 'todo', priority: body.priority || 'medium', assignee_id: body.assignee_id || null, due_date: body.due_date || null });
+          return sendJson(res, 201, { ok: true, task });
+        }
+      }
+      if (method === 'POST' && parts.length === 5 && parts[4] === 'apply-template') {
+        const template = body.template;
+        if (!PROJECT_TEMPLATES[template]) return sendError(res, 400, 'template inválido. Use trafego, social, landing ou audiovisual.');
+        const existing = await db.list('tasks', { project_id: projectId });
+        const existingTitles = new Set(existing.map((t) => t.title));
+        let created = 0, skipped = 0;
+        for (const title of PROJECT_TEMPLATES[template]) {
+          if (existingTitles.has(title)) { skipped++; continue; }
+          await db.insert('tasks', { project_id: projectId, title, status: 'todo', priority: 'medium', assignee_id: null, due_date: null });
+          created++;
+        }
+        return sendJson(res, 200, { ok: true, created, skipped });
+      }
+    }
+    // POST /api/crm/projects/:id/tasks/:taskId/status (7 segmentos)
+    if (method === 'POST' && parts.length === 7 && parts[2] === 'projects' && parts[4] === 'tasks' && parts[6] === 'status') {
+      const project = await db.get('projects', parts[3]);
+      if (!project || (project.company_id !== companyId && project.company_id !== null)) return sendError(res, 404, 'Projeto não encontrado.');
+      const task = await db.get('tasks', parts[5]);
+      if (!task || task.project_id !== parts[3]) return sendError(res, 404, 'Tarefa não encontrada.');
+      if (!['todo', 'doing', 'review', 'done'].includes(body.status)) return sendError(res, 400, 'status inválido.');
+      const updated = await db.update('tasks', parts[5], { status: body.status });
+      return sendJson(res, 200, { ok: true, task: updated });
+    }
+
+    // Membros internos (equipa da agência, partilhada)
+    if (pathname === '/api/crm/internal-members') {
+      if (method === 'GET') return sendJson(res, 200, { ok: true, internal_members: await db.list('internal_members') });
+      if (method === 'POST') {
+        if (!body.name) return sendError(res, 400, 'name é obrigatório.');
+        const member = await db.insert('internal_members', { name: body.name, area: body.area || '', role: body.role || '' });
+        return sendJson(res, 201, { ok: true, internal_member: member });
+      }
+    }
+
+    return sendError(res, 404, 'Rota do CRM não encontrada.');
+  }
+
+  // --- Arquivos estáticos (frontend) -----------------------------------------
+  if (method === 'GET') return serveStatic(req, res, pathname);
+  return sendError(res, 404, 'Rota não encontrada.');
+}
+
+// ---------------------------------------------------------------------------
+// Inicialização
+// ---------------------------------------------------------------------------
+async function start() {
+  await db.init();
+  console.log(`[db] Modo: ${db.isPostgres() ? 'Postgres (DATABASE_URL)' : 'JSON local ./data/workhub-data.json — APENAS DESENVOLVIMENTO'}`);
+  if (!db.isPostgres()) console.log('[db] AVISO: em produção no Railway, configure DATABASE_URL.');
+  // PIN inicial do dono: só cria se ainda não existir dono.
+  const existingPin = await db.getOwnerPinHash();
+  if (!existingPin && process.env.OWNER_PIN) {
+    await db.setOwnerPinHash(hashSecret(process.env.OWNER_PIN));
+    console.log('[auth] PIN do dono criado a partir de OWNER_PIN.');
+  } else if (!existingPin) {
+    console.log('[auth] AVISO: nenhum PIN do dono configurado (defina OWNER_PIN). Login do dono indisponível.');
+  }
+  await seedDemoIfEmpty();
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      console.error('[server]', err);
+      if (!res.headersSent) sendError(res, 500, 'Erro interno do servidor.');
+    });
+  });
+  server.listen(PORT, () => console.log(`[server] WorkHub a ouvir na porta ${PORT}`));
+}
+
+if (require.main === module) start().catch((err) => { console.error(err); process.exit(1); });
+module.exports = { handleRequest, start };

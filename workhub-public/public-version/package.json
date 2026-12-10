@@ -1,0 +1,1 @@
+{"dependencies":{"pg":"^8.13.1"},"description":"WorkHub CRM — versão pública standalone (backend Node.js sem framework)","engines":{"node":">=18"},"main":"server.js","name":"workhub-public","private":true,"scripts":{"start":"node server.js"},"type":"commonjs","version":"1.0.0"}

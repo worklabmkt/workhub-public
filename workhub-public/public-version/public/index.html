@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WorkHub by WorkLab — Os teus leads, o teu funil e os teus follow-ups</title>
+<meta name="description" content="WorkHub by WorkLab — Os teus leads, o teu funil e os teus follow-ups — num só lugar.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <!-- Ecrã de início de sessão -->
+  <div id="login-screen" class="login-screen" hidden>
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="login-logo">WORKHUB</div>
+        <div class="login-by">by WorkLab</div>
+        <p class="login-tagline">Os teus leads, o teu funil e os teus follow-ups — num só lugar.</p>
+      </div>
+      <div class="login-tabs" role="tablist">
+        <button type="button" class="login-tab active" data-tab="client" role="tab">Sou cliente</button>
+        <button type="button" class="login-tab" data-tab="owner" role="tab">Worklab</button>
+      </div>
+      <form id="form-login-client" class="login-form">
+        <label>E-mail da empresa
+          <input type="email" name="email" required autocomplete="email" placeholder="empresa@exemplo.pt">
+        </label>
+        <label>Código de acesso
+          <input type="text" name="code" required autocomplete="off" placeholder="Código fornecido pela Worklab" inputmode="text">
+        </label>
+        <p class="form-hint">O código de acesso é criado pela Worklab para cada empresa. Sem código, não é possível entrar.</p>
+        <button type="submit" class="btn btn-gold btn-block">Entrar no CRM</button>
+      </form>
+      <form id="form-login-owner" class="login-form" hidden>
+        <label>PIN do dono
+          <input type="password" name="pin" required autocomplete="current-password" placeholder="PIN da Worklab" inputmode="numeric">
+        </label>
+        <p class="form-hint">Área reservada à Worklab — gestão de empresas, financeiro, contratos e auditoria.</p>
+        <button type="submit" class="btn btn-gold btn-block">Entrar como Worklab</button>
+      </form>
+      <p id="login-error" class="error-text" role="alert" hidden></p>
+      <p class="login-foot">WorkHub by WorkLab · Osasco — São Paulo · Atendimento em todo o Brasil</p>
+    </div>
+  </div>
+
+  <!-- Aplicação -->
+  <div id="shell" class="shell" hidden>
+    <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-label="Abrir ou fechar o menu">☰</button>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-logo">WORKHUB</div>
+        <div class="sidebar-by">by WorkLab</div>
+      </div>
+      <div id="sidebar-who" class="sidebar-who"></div>
+      <nav id="sidebar-nav" class="sidebar-nav" aria-label="Navegação principal"></nav>
+      <div class="sidebar-foot">
+        <button id="btn-logout" type="button" class="btn btn-ghost btn-block">Terminar sessão</button>
+        <p class="sidebar-foot-note">workhubcrm.com.br</p>
+      </div>
+    </aside>
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+    <main class="main">
+      <div id="toast" class="toast" role="status" hidden></div>
+      <div id="view" class="view"></div>
+    </main>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

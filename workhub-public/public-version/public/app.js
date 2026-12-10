@@ -1,0 +1,1006 @@
+/* WorkHub by WorkLab — frontend público (vanilla JS, sem framework, sem CDN)
+   Contrato da API: ver tarefa. Nenhum dado é inventado: se a API falhar ou
+   devolver null, mostra-se o erro / "—" com a explicação do que falta. */
+(function () {
+  'use strict';
+
+  /* ---------- Constantes ---------- */
+  var STAGES = [
+    ['novo', 'Novo'], ['em_atendimento', 'Em atendimento'], ['qualificado', 'Qualificado'],
+    ['proposta_enviada', 'Proposta enviada'], ['em_negociacao', 'Em negociação'],
+    ['venda_realizada', 'Venda realizada'], ['perdido', 'Perdido']
+  ];
+  var STAGE_LABEL = {}; STAGES.forEach(function (s) { STAGE_LABEL[s[0]] = s[1]; });
+  var TASK_STATUSES = [['todo', 'Por fazer'], ['doing', 'Em curso'], ['review', 'Em revisão'], ['done', 'Concluído']];
+  var TASK_LABEL = {}; TASK_STATUSES.forEach(function (s) { TASK_LABEL[s[0]] = s[1]; });
+  var TEMPLATES = [['trafego', 'Onboarding — Tráfego pago'], ['social', 'Onboarding — Social media'], ['landing', 'Onboarding — Landing page'], ['audiovisual', 'Onboarding — Audiovisual']];
+
+  var session = { token: null, scope: null, company: null };
+
+  /* ---------- Utilitários ---------- */
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function money(v) {
+    if (v == null || v === '' || isNaN(Number(v))) return '—';
+    return 'R$ ' + Number(v).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function num(v) {
+    if (v == null || v === '' || isNaN(Number(v))) return '—';
+    return Number(v).toLocaleString('pt-BR');
+  }
+  function metric(v, missing) {
+    if (v == null || v === '') return '<span title="' + esc(missing) + '">—</span>';
+    return esc(v);
+  }
+  function fmtDate(v) {
+    if (!v) return '—';
+    var d = new Date(v);
+    return isNaN(d) ? esc(v) : d.toLocaleDateString('pt-PT');
+  }
+  function fmtDateTime(v) {
+    if (!v) return '—';
+    var d = new Date(v);
+    return isNaN(d) ? esc(v) : d.toLocaleString('pt-PT');
+  }
+  function emptyState(title, text) {
+    return '<div class="empty"><strong>' + esc(title) + '</strong>' + esc(text) + '</div>';
+  }
+  function loadingHtml(text) { return '<div class="loading">' + esc(text || 'A carregar…') + '</div>'; }
+  function toast(msg, isError) {
+    var t = $('#toast'); if (!t) return;
+    t.textContent = msg; t.classList.toggle('error', !!isError); t.hidden = false;
+    clearTimeout(t._timer); t._timer = setTimeout(function () { t.hidden = true; }, 6000);
+  }
+  function showError(msg) { toast(msg, true); }
+  function phoneDigits(p) { return String(p || '').replace(/\D/g, ''); }
+
+  /* ---------- API ---------- */
+  async function api(path, options) {
+    options = options || {};
+    var headers = { 'Content-Type': 'application/json' };
+    if (session.token) headers['Authorization'] = 'Bearer ' + session.token;
+    var res;
+    try {
+      res = await fetch(path, {
+        method: options.method || 'GET',
+        headers: headers,
+        body: options.body ? JSON.stringify(options.body) : undefined
+      });
+    } catch (e) {
+      throw new Error('Não foi possível ligar ao servidor. Verifica a ligação e tenta novamente. (' + e.message + ')');
+    }
+    var data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      var msg = (data && (data.error || data.message)) || ('Erro ' + res.status + ' ao comunicar com o servidor.');
+      throw new Error(msg);
+    }
+    return data;
+  }
+  function get(path) { return api(path); }
+  function post(path, body) { return api(path, { method: 'POST', body: body || {} }); }
+  function put(path, body) { return api(path, { method: 'PUT', body: body || {} }); }
+  function del(path) { return api(path, { method: 'DELETE' }); }
+
+  /* ---------- Autenticação ---------- */
+  function saveToken(token, scope, company) {
+    session.token = token; session.scope = scope || null; session.company = company || null;
+    try {
+      localStorage.setItem('workhub_token', token);
+      localStorage.setItem('workhub_scope', scope || '');
+      if (company) localStorage.setItem('workhub_company', JSON.stringify(company));
+    } catch (e) { /* armazenamento indisponível: a sessão dura só nesta página */ }
+  }
+  function clearSession() {
+    session = { token: null, scope: null, company: null };
+    try {
+      localStorage.removeItem('workhub_token'); localStorage.removeItem('workhub_scope'); localStorage.removeItem('workhub_company');
+    } catch (e) {}
+  }
+  function loadStoredSession() {
+    try {
+      var t = localStorage.getItem('workhub_token');
+      if (!t) return false;
+      session.token = t; session.scope = localStorage.getItem('workhub_scope') || null;
+      var c = localStorage.getItem('workhub_company');
+      session.company = c ? JSON.parse(c) : null;
+      return true;
+    } catch (e) { return false; }
+  }
+  async function checkMe() {
+    try {
+      var me = await get('/api/auth/me');
+      if (me && me.scope) session.scope = me.scope;
+      if (me && me.company) session.company = me.company;
+      return true;
+    } catch (e) { return false; }
+  }
+  async function logout() {
+    try { await post('/api/auth/logout', {}); } catch (e) { /* sair na mesma */ }
+    clearSession(); showLogin();
+  }
+
+  /* ---------- Navegação ---------- */
+  var OWNER_NAV = [
+    { section: 'Worklab' },
+    { hash: '#/owner', label: 'Painel', view: 'owner-dashboard' },
+    { hash: '#/owner/empresas', label: 'Empresas', view: 'owner-companies' },
+    { hash: '#/owner/financeiro', label: 'Financeiro', view: 'owner-finance' },
+    { hash: '#/owner/contratos', label: 'Contratos', view: 'owner-contracts' },
+    { hash: '#/owner/auditoria', label: 'Auditoria', view: 'owner-audit' }
+  ];
+  var CLIENT_NAV = [
+    { section: 'CRM' },
+    { hash: '#/crm', label: 'Dashboard', view: 'dashboard' },
+    { hash: '#/crm/funil', label: 'Funil', view: 'funnel' },
+    { hash: '#/crm/leads', label: 'Leads', view: 'leads' },
+    { hash: '#/crm/agenda', label: 'Agenda', view: 'agenda' },
+    { hash: '#/crm/meta', label: 'Meta Ads', view: 'meta' },
+    { hash: '#/crm/relatorios', label: 'Relatórios', view: 'reports' },
+    { hash: '#/crm/whatsapp', label: 'WhatsApp', view: 'whatsapp' },
+    { section: 'Empresa' },
+    { hash: '#/crm/empresa', label: 'Empresa', view: 'company' },
+    { hash: '#/crm/projetos', label: 'Projetos', view: 'projects' }
+  ];
+  function navForScope() { return session.scope === 'owner' ? OWNER_NAV : CLIENT_NAV; }
+  function defaultHash() { return session.scope === 'owner' ? '#/owner' : '#/crm'; }
+
+  function showLogin() {
+    $('#login-screen').hidden = false; $('#shell').hidden = true;
+    $('#login-error').hidden = true;
+  }
+  function showShell() {
+    $('#login-screen').hidden = true; $('#shell').hidden = false;
+    var nav = navForScope();
+    $('#sidebar-nav').innerHTML = nav.map(function (item) {
+      if (item.section) return '<div class="nav-section">' + esc(item.section) + '</div>';
+      return '<a href="' + item.hash + '" data-view="' + item.view + '">' + esc(item.label) + '</a>';
+    }).join('');
+    $('#sidebar-who').innerHTML = session.scope === 'owner'
+      ? '<strong>Worklab</strong>Área do dono · gestão geral'
+      : '<strong>' + esc(session.company ? session.company.name : 'Cliente') + '</strong>CRM da empresa';
+    if (!location.hash || location.hash === '#/' || location.hash === '#') location.hash = defaultHash();
+    route();
+  }
+  function setActiveNav(view) {
+    $all('#sidebar-nav a').forEach(function (a) { a.classList.toggle('active', a.dataset.view === view); });
+  }
+
+  /* ---------- Router ---------- */
+  var ROUTES = {
+    'owner-dashboard': renderOwnerDashboard, 'owner-companies': renderOwnerCompanies,
+    'owner-finance': renderOwnerFinance, 'owner-contracts': renderOwnerContracts,
+    'owner-audit': renderOwnerAudit,
+    'dashboard': renderDashboard, 'funnel': renderFunnel, 'leads': renderLeads,
+    'agenda': renderAgenda, 'meta': renderMeta, 'reports': renderReports,
+    'whatsapp': renderWhatsApp, 'company': renderCompany, 'projects': renderProjects
+  };
+  function route() {
+    if (!session.token) { showLogin(); return; }
+    var hash = location.hash || defaultHash();
+    var nav = navForScope();
+    var found = null;
+    nav.forEach(function (item) { if (item.hash === hash) found = item; });
+    if (!found) { location.hash = defaultHash(); return; }
+    setActiveNav(found.view);
+    closeSidebarMobile();
+    var viewEl = $('#view');
+    viewEl.innerHTML = loadingHtml();
+    Promise.resolve().then(function () { return ROUTES[found.view](viewEl); }).catch(function (e) {
+      viewEl.innerHTML = '<h1>Ocorreu um erro</h1><p class="error-text">' + esc(e.message) + '</p>' +
+        '<p class="muted">Os dados não foram carregados. Tenta novamente.</p>' +
+        '<button class="btn" onclick="location.reload()">Recarregar</button>';
+    });
+  }
+  function closeSidebarMobile() {
+    $('#sidebar').classList.remove('open'); $('#sidebar-backdrop').hidden = true;
+  }
+
+  /* ---------- Modal ---------- */
+  function openModal(html) {
+    closeModal();
+    var bd = document.createElement('div');
+    bd.className = 'modal-backdrop'; bd.id = 'modal-backdrop';
+    bd.innerHTML = '<div class="modal" role="dialog" aria-modal="true">' + html + '</div>';
+    bd.addEventListener('click', function (e) { if (e.target === bd) closeModal(); });
+    document.body.appendChild(bd);
+  }
+  function closeModal() { var m = $('#modal-backdrop'); if (m) m.remove(); }
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+
+  /* ---------- Formulários genéricos ---------- */
+  function formValues(form) {
+    var out = {}; var fd = new FormData(form);
+    fd.forEach(function (v, k) { out[k] = typeof v === 'string' ? v.trim() : v; });
+    return out;
+  }
+  function viewHead(title, sub, actionsHtml) {
+    return '<div class="view-head"><div><h1>' + esc(title) + '</h1><p>' + esc(sub || '') + '</p></div>' +
+      (actionsHtml ? '<div class="actions">' + actionsHtml + '</div>' : '') + '</div>';
+  }
+  function statCard(label, value, sub) {
+    return '<div class="card"><div class="stat-num">' + value + '</div><div class="stat-label">' + esc(label) + '</div>' +
+      (sub ? '<div class="small muted">' + esc(sub) + '</div>' : '') + '</div>';
+  }
+  function stageBadge(stage) {
+    var cls = stage === 'venda_realizada' ? 'badge-green' : stage === 'perdido' ? 'badge-red' : stage === 'novo' ? 'badge-gold' : '';
+    return '<span class="badge ' + cls + '">' + esc(STAGE_LABEL[stage] || stage || '—') + '</span>';
+  }
+
+  /* ================= OWNER ================= */
+  async function renderOwnerDashboard(viewEl) {
+    var data;
+    try { data = await get('/api/owner/overview'); } catch (e) { throw e; }
+    var o = data || {};
+    viewEl.innerHTML = viewHead('Painel da Worklab', 'Visão geral de todas as empresas, leads e valores.') +
+      '<div class="grid grid-4">' +
+      statCard('Empresas', num(o.total_companies != null ? o.total_companies : (o.companies ? o.companies.length : null))) +
+      statCard('Empresas ativas', num(o.active_companies)) +
+      statCard('Leads (total)', num(o.total_leads)) +
+      statCard('Receita', money(o.total_revenue != null ? o.total_revenue : o.revenue)) +
+      '</div>' +
+      '<div class="grid grid-2 mt">' +
+      '<div class="card"><h3>Leads por empresa</h3>' + renderKeyList(o.leads_by_company || o.by_company, 'Ainda não há leads registados em nenhuma empresa.') + '</div>' +
+      '<div class="card"><h3>Atividade recente</h3>' + renderKeyList(o.recent_activity || o.recent, 'Ainda não há atividade recente registada.') + '</div>' +
+      '</div>' +
+      '<p class="small muted mt">Os valores acima vêm do servidor. Se algum valor aparecer como “—”, significa que o servidor ainda não o devolveu.</p>';
+  }
+  function renderKeyList(items, emptyMsg) {
+    if (!items) return emptyState('Sem dados', emptyMsg);
+    if (Array.isArray(items)) {
+      if (!items.length) return emptyState('Sem dados', emptyMsg);
+      return items.map(function (it) {
+        if (typeof it === 'string') return '<div class="list-item"><span>' + esc(it) + '</span></div>';
+        return '<div class="list-item"><span>' + esc(it.name || it.label || it.company || JSON.stringify(it)) + '</span><strong>' + esc(it.count != null ? it.count : (it.value != null ? it.value : '')) + '</strong></div>';
+      }).join('');
+    }
+    var keys = Object.keys(items);
+    if (!keys.length) return emptyState('Sem dados', emptyMsg);
+    return keys.map(function (k) { return '<div class="list-item"><span>' + esc(k) + '</span><strong>' + esc(items[k]) + '</strong></div>'; }).join('');
+  }
+
+  async function renderOwnerCompanies(viewEl) {
+    var companies = await get('/api/owner/companies');
+    var list = Array.isArray(companies) ? companies : (companies.companies || []);
+    viewEl.innerHTML = viewHead('Empresas', 'Cada empresa tem o seu CRM separado. Só a Worklab vê todas.', '<button class="btn btn-gold" id="btn-new-company">Nova empresa</button>') +
+      '<div class="card"><h3>Criar empresa</h3><form id="form-company" class="form-row">' +
+      '<label>Nome da empresa<input name="name" required placeholder="Ex.: Horizonte Imóveis"></label>' +
+      '<label>E-mail de contacto<input type="email" name="email" placeholder="empresa@exemplo.pt"></label>' +
+      '<label>Telefone<input name="phone" placeholder="+351 …"></label>' +
+      '<label>Segmento<input name="segment" placeholder="Ex.: Imobiliário"></label>' +
+      '<div><button class="btn btn-gold" type="submit">Criar empresa</button></div></form>' +
+      '<p class="form-hint">Depois de criar, define o acesso do cliente (e-mail + código) no botão “Acesso do cliente”.</p></div>' +
+      '<div class="mt" id="companies-list">' + companiesTable(list) + '</div>';
+    $('#btn-new-company').addEventListener('click', function () { $('#form-company').scrollIntoView({ behavior: 'smooth' }); });
+    $('#form-company').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/owner/companies', formValues(e.target)); toast('Empresa criada.'); route(); }
+      catch (err) { showError(err.message); }
+    });
+    bindCompanyRows(viewEl);
+  }
+  function companiesTable(list) {
+    if (!list.length) return emptyState('Ainda não há empresas', 'Cria a primeira empresa no formulário acima. Nenhum dado de demonstração é mostrado aqui.');
+    return '<div class="table-wrap"><table><thead><tr><th>Empresa</th><th>Contacto</th><th>Segmento</th><th>Estado</th><th>Ações</th></tr></thead><tbody>' +
+      list.map(function (c) {
+        return '<tr><td><strong>' + esc(c.name) + '</strong><br><span class="small muted">' + esc(c.id || '') + '</span></td>' +
+          '<td>' + esc(c.email || '—') + '<br><span class="small muted">' + esc(c.phone || '') + '</span></td>' +
+          '<td>' + esc(c.segment || '—') + '</td>' +
+          '<td>' + (c.active === false ? '<span class="badge badge-red">Inativa</span>' : '<span class="badge badge-green">Ativa</span>') + '</td>' +
+          '<td><div class="actions">' +
+          '<button class="btn btn-sm" data-act="access" data-id="' + esc(c.id) + '">Acesso do cliente</button>' +
+          '<button class="btn btn-sm btn-outline" data-act="edit" data-id="' + esc(c.id) + '">Editar</button>' +
+          '<button class="btn btn-sm btn-outline" data-act="open" data-id="' + esc(c.id) + '" data-name="' + esc(c.name) + '">Abrir CRM</button>' +
+          '<button class="btn btn-sm btn-danger" data-act="delete" data-id="' + esc(c.id) + '">Eliminar</button>' +
+          '</div></td></tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+  function bindCompanyRows(viewEl) {
+    $all('[data-act]', viewEl).forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        var id = btn.dataset.id, act = btn.dataset.act;
+        if (act === 'open') { toast('Para abrir o CRM desta empresa, usa o acesso do cliente com o e-mail e o código definidos.'); return; }
+        if (act === 'delete') {
+          if (!confirm('Eliminar esta empresa? Esta ação não pode ser desfeita.')) return;
+          try { await del('/api/owner/companies/' + encodeURIComponent(id)); toast('Empresa eliminada.'); route(); }
+          catch (e) { showError(e.message); }
+          return;
+        }
+        if (act === 'edit') {
+          openModal('<div class="modal-head"><h2>Editar empresa</h2><button class="btn btn-ghost btn-sm" onclick="document.getElementById(\'modal-backdrop\').remove()">Fechar</button></div>' +
+            '<form id="form-edit-company"><label>Nome da empresa<input name="name" required></label>' +
+            '<label>E-mail de contacto<input type="email" name="email"></label>' +
+            '<label>Telefone<input name="phone"></label><label>Segmento<input name="segment"></label>' +
+            '<button class="btn btn-gold" type="submit">Guardar alterações</button></form>');
+          var f = $('#form-edit-company');
+          try { var c = await get('/api/owner/companies/' + encodeURIComponent(id)); var cc = c.company || c; ['name', 'email', 'phone', 'segment'].forEach(function (k) { if (f.elements[k] && cc[k] != null) f.elements[k].value = cc[k]; }); } catch (e) {}
+          f.addEventListener('submit', async function (ev) {
+            ev.preventDefault();
+            try { await put('/api/owner/companies/' + encodeURIComponent(id), formValues(f)); closeModal(); toast('Empresa atualizada.'); route(); }
+            catch (err) { showError(err.message); }
+          });
+          return;
+        }
+        if (act === 'access') {
+          openModal('<div class="modal-head"><h2>Acesso do cliente</h2><button class="btn btn-ghost btn-sm" onclick="document.getElementById(\'modal-backdrop\').remove()">Fechar</button></div>' +
+            '<p class="muted">Define o e-mail e o código com que o cliente entra no CRM da empresa. O cliente entra com e-mail + código, sem palavra-passe.</p>' +
+            '<form id="form-access"><label>E-mail do cliente<input type="email" name="email" required></label>' +
+            '<label>Código de acesso<input name="code" required autocomplete="off"></label>' +
+            '<label>Estado<select name="active"><option value="true">Ativo</option><option value="false">Inativo</option></select></label>' +
+            '<button class="btn btn-gold" type="submit">Guardar acesso</button></form>');
+          $('#form-access').addEventListener('submit', async function (ev) {
+            ev.preventDefault();
+            var v = formValues(ev.target); v.active = v.active === 'true';
+            try { await post('/api/owner/companies/' + encodeURIComponent(id) + '/access', v); closeModal(); toast('Acesso do cliente guardado.'); }
+            catch (err) { showError(err.message); }
+          });
+        }
+      });
+    });
+  }
+
+  async function renderOwnerFinance(viewEl) {
+    var items = await get('/api/owner/finance');
+    var list = Array.isArray(items) ? items : (items.finance || items.items || []);
+    var total = list.reduce(function (s, it) { return s + (Number(it.amount || it.value || 0) || 0); }, 0);
+    viewEl.innerHTML = viewHead('Financeiro', 'Receitas e despesas da Worklab.') +
+      '<div class="grid grid-3"><div class="card">' + statCard('Total registado', money(list.length ? total : null), list.length ? 'Soma dos registos abaixo.' : 'Ainda não há registos.') + '</div></div>' +
+      '<div class="card mt"><h3>Novo registo</h3><form id="form-finance" class="form-row-3">' +
+      '<label>Descrição<input name="description" required placeholder="Ex.: Mensalidade — Cliente X"></label>' +
+      '<label>Valor (R$)<input type="number" step="0.01" name="amount" required placeholder="500.00"></label>' +
+      '<label>Tipo<select name="type"><option value="receita">Receita</option><option value="despesa">Despesa</option></select></label>' +
+      '<label>Data<input type="date" name="date"></label><label>Empresa<input name="company" placeholder="Empresa (se aplicável)"></label>' +
+      '<div><button class="btn btn-gold" type="submit">Registar</button></div></form></div>' +
+      '<div class="mt">' + financeTable(list) + '</div>';
+    $('#form-finance').addEventListener('submit', async function (e) {
+      e.preventDefault(); var v = formValues(e.target); v.amount = Number(v.amount);
+      try { await post('/api/owner/finance', v); toast('Registo financeiro criado.'); route(); } catch (err) { showError(err.message); }
+    });
+  }
+  function financeTable(list) {
+    if (!list.length) return emptyState('Ainda não há registos financeiros', 'Usa o formulário acima para registar a primeira receita ou despesa.');
+    return '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Descrição</th><th>Tipo</th><th>Valor</th></tr></thead><tbody>' +
+      list.map(function (it) { return '<tr><td>' + fmtDate(it.date || it.created_at) + '</td><td>' + esc(it.description || it.label || '—') + '</td><td>' + esc(it.type || '—') + '</td><td>' + money(it.amount != null ? it.amount : it.value) + '</td></tr>'; }).join('') +
+      '</tbody></table></div>';
+  }
+
+  async function renderOwnerContracts(viewEl) {
+    var items = await get('/api/owner/contracts');
+    var list = Array.isArray(items) ? items : (items.contracts || []);
+    viewEl.innerHTML = viewHead('Contratos', 'Contratos da Worklab com os clientes.') +
+      '<div class="card"><h3>Novo contrato</h3><form id="form-contract" class="form-row-3">' +
+      '<label>Empresa / cliente<input name="company" required></label>' +
+      '<label>Serviço<input name="service" placeholder="Ex.: Gestão de tráfego"></label>' +
+      '<label>Valor mensal (R$)<input type="number" step="0.01" name="amount" placeholder="500.00"></label>' +
+      '<label>Início<input type="date" name="start_date"></label><label>Fim<input type="date" name="end_date"></label>' +
+      '<label>Estado<select name="status"><option value="ativo">Ativo</option><option value="pendente">Pendente</option><option value="terminado">Terminado</option></select></label>' +
+      '<div><button class="btn btn-gold" type="submit">Criar contrato</button></div></form></div>' +
+      '<div class="mt">' + (list.length ? '<div class="table-wrap"><table><thead><tr><th>Empresa</th><th>Serviço</th><th>Valor</th><th>Período</th><th>Estado</th></tr></thead><tbody>' +
+        list.map(function (c) { return '<tr><td>' + esc(c.company || c.client || '—') + '</td><td>' + esc(c.service || '—') + '</td><td>' + money(c.amount != null ? c.amount : c.value) + '</td><td>' + fmtDate(c.start_date) + ' — ' + fmtDate(c.end_date) + '</td><td>' + esc(c.status || '—') + '</td></tr>'; }).join('') + '</tbody></table></div>'
+        : emptyState('Ainda não há contratos', 'Cria o primeiro contrato no formulário acima.')) + '</div>';
+    $('#form-contract').addEventListener('submit', async function (e) {
+      e.preventDefault(); var v = formValues(e.target); if (v.amount) v.amount = Number(v.amount);
+      try { await post('/api/owner/contracts', v); toast('Contrato criado.'); route(); } catch (err) { showError(err.message); }
+    });
+  }
+
+  async function renderOwnerAudit(viewEl) {
+    var items = await get('/api/owner/audit');
+    var list = Array.isArray(items) ? items : (items.audit || items.entries || []);
+    viewEl.innerHTML = viewHead('Auditoria', 'Registo de ações no sistema.') +
+      (list.length ? '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Ação</th><th>Utilizador</th><th>Detalhe</th></tr></thead><tbody>' +
+        list.map(function (a) { return '<tr><td>' + fmtDateTime(a.created_at || a.date) + '</td><td>' + esc(a.action || a.event || '—') + '</td><td>' + esc(a.user || a.actor || '—') + '</td><td>' + esc(a.detail || a.description || '') + '</td></tr>'; }).join('') + '</tbody></table></div>'
+        : emptyState('Ainda não há registos de auditoria', 'As ações no sistema vão aparecer aqui quando forem registadas.'));
+  }
+
+  /* ================= CLIENT: Dashboard / Funil / Leads ================= */
+  async function renderDashboard(viewEl) {
+    var d = await get('/api/crm/dashboard');
+    var byStage = d.by_stage || d.funnel || {};
+    var total = d.total_leads != null ? d.total_leads : STAGES.reduce(function (s, st) { return s + (Number(byStage[st[0]] || 0) || 0); }, 0);
+    var recent = d.recent_leads || d.recent || [];
+    var followups = d.followups || d.upcoming_followups || [];
+    viewEl.innerHTML = viewHead('Dashboard', session.company ? session.company.name : 'O teu CRM') +
+      '<div class="grid grid-4">' +
+      statCard('Leads', num(total)) +
+      statCard('Em atendimento', num(byStage.em_atendimento)) +
+      statCard('Vendas realizadas', num(byStage.venda_realizada)) +
+      statCard('Follow-ups pendentes', num(d.pending_followups != null ? d.pending_followups : (Array.isArray(followups) ? followups.length : null))) +
+      '</div>' +
+      '<div class="grid grid-2 mt"><div class="card"><h3>Funil por etapa</h3>' +
+      (STAGES.map(function (st) { var n = Number(byStage[st[0]] || 0) || 0; var pct = total ? Math.round(n / total * 100) : 0;
+        return '<div class="list-item"><span>' + esc(st[1]) + '</span><strong>' + n + ' · ' + pct + '%</strong></div>'; }).join('')) + '</div>' +
+      '<div class="card"><h3>Follow-ups próximos</h3>' + followupList(followups, 'Não há follow-ups registados.') + '</div></div>' +
+      '<div class="card mt"><h3>Leads recentes</h3>' + leadList(recent) + '</div>';
+  }
+  function leadList(list) {
+    if (!list || !list.length) return emptyState('Ainda não há leads', 'Os leads das campanhas de formulário do Meta vão aparecer aqui. Também podes criar um lead manualmente na página Leads.');
+    return list.map(function (l) { return '<div class="list-item"><span><strong>' + esc(l.name || 'Sem nome') + '</strong><br><span class="small muted">' + esc(l.phone || l.email || '') + '</span></span><span>' + stageBadge(l.stage) + '<br><span class="small muted">' + fmtDate(l.created_at) + '</span></span></div>'; }).join('');
+  }
+  function followupList(list, emptyMsg) {
+    if (!list || !list.length) return emptyState('Sem follow-ups', emptyMsg || 'Não há follow-ups nesta lista.');
+    return list.map(function (f) {
+      var done = f.done || f.completed;
+      return '<div class="list-item"><span><strong>' + esc(f.title || f.note || f.lead_name || 'Follow-up') + '</strong><br><span class="small muted">' + esc(f.lead_name || '') + ' · ' + fmtDate(f.due_date || f.date) + '</span></span>' +
+        (done ? '<span class="badge badge-green">Concluído</span>' : '<button class="btn btn-sm btn-outline" data-done="' + esc(f.id) + '">Concluir</button>') + '</div>';
+    }).join('');
+  }
+
+  var cachedFields = null;
+  async function getCustomFields() {
+    if (cachedFields) return cachedFields;
+    try { var r = await get('/api/crm/custom-fields'); cachedFields = Array.isArray(r) ? r : (r.fields || r.custom_fields || []); }
+    catch (e) { cachedFields = []; }
+    return cachedFields;
+  }
+  function customFieldInputs(fields, lead) {
+    lead = lead || {};
+    var vals = lead.custom_fields || lead.custom || {};
+    return fields.map(function (f) {
+      var val = vals[f.id] != null ? vals[f.id] : (vals[f.name] != null ? vals[f.name] : (lead[f.name] || ''));
+      return '<label>' + esc(f.label || f.name) + '<input name="cf_' + esc(f.id || f.name) + '" value="' + esc(val) + '" placeholder="' + esc(f.label || f.name) + '"></label>';
+    }).join('');
+  }
+  function collectCustomFields(form, fields) {
+    var out = {}; var v = formValues(form);
+    fields.forEach(function (f) { var k = 'cf_' + (f.id || f.name); if (v[k] != null && v[k] !== '') out[f.id || f.name] = v[k]; });
+    return out;
+  }
+
+  async function renderFunnel(viewEl) {
+    var leads = await get('/api/crm/leads');
+    var list = Array.isArray(leads) ? leads : (leads.leads || []);
+    viewEl.innerHTML = viewHead('Funil', 'Arrasta um lead entre etapas ou usa o menu da etapa no cartão. Clica num lead para ver o detalhe.') +
+      '<div class="kanban" id="kanban">' + STAGES.map(function (st) {
+        var col = list.filter(function (l) { return (l.stage || 'novo') === st[0]; });
+        return '<div class="kanban-col" data-stage="' + st[0] + '"><h3>' + esc(st[1]) + ' <span>' + col.length + '</span></h3>' +
+          col.map(kanbanCard).join('') + '</div>';
+      }).join('') + '</div>' +
+      (list.length ? '' : emptyState('Ainda não há leads no funil', 'Os leads das campanhas vão aparecer aqui por etapa.'));
+    bindKanban(viewEl, list);
+  }
+  function kanbanCard(l) {
+    return '<div class="kanban-card" draggable="true" data-id="' + esc(l.id) + '" data-lead="' + esc(l.id) + '">' +
+      '<strong>' + esc(l.name || 'Sem nome') + '</strong>' +
+      '<span class="small">' + esc(l.phone || l.email || '') + '</span><br>' +
+      '<span class="small muted">' + esc(l.source || l.origin || '') + ' · ' + fmtDate(l.created_at) + '</span>' +
+      '<div class="stage-move"><select data-move="' + esc(l.id) + '" aria-label="Mudar etapa">' +
+      '<option value="">Mover para…</option>' + STAGES.map(function (s) { return '<option value="' + s[0] + '"' + ((l.stage || 'novo') === s[0] ? ' disabled' : '') + '>' + esc(s[1]) + '</option>'; }).join('') +
+      '</select></div></div>';
+  }
+  function bindKanban(viewEl, list) {
+    $all('.kanban-card', viewEl).forEach(function (card) {
+      card.addEventListener('click', function (e) { if (e.target.tagName !== 'SELECT') openLeadDetail(card.dataset.id); });
+      card.addEventListener('dragstart', function (e) { e.dataTransfer.setData('text/plain', card.dataset.id); });
+    });
+    $all('.kanban-col', viewEl).forEach(function (col) {
+      col.addEventListener('dragover', function (e) { e.preventDefault(); col.classList.add('drag-over'); });
+      col.addEventListener('dragleave', function () { col.classList.remove('drag-over'); });
+      col.addEventListener('drop', async function (e) {
+        e.preventDefault(); col.classList.remove('drag-over');
+        var id = e.dataTransfer.getData('text/plain');
+        try { await post('/api/crm/leads/' + encodeURIComponent(id) + '/stage', { stage: col.dataset.stage }); toast('Lead movido para ' + STAGE_LABEL[col.dataset.stage] + '.'); route(); }
+        catch (err) { showError(err.message); }
+      });
+    });
+    $all('[data-move]', viewEl).forEach(function (sel) {
+      sel.addEventListener('change', async function () {
+        if (!sel.value) return;
+        try { await post('/api/crm/leads/' + encodeURIComponent(sel.dataset.move) + '/stage', { stage: sel.value }); toast('Lead movido.'); route(); }
+        catch (err) { showError(err.message); sel.value = ''; }
+      });
+    });
+  }
+  async function openLeadDetail(id) {
+    var leads = await get('/api/crm/leads');
+    var list = Array.isArray(leads) ? leads : (leads.leads || []);
+    var l = list.find(function (x) { return String(x.id) === String(id); });
+    if (!l) { showError('Lead não encontrado.'); return; }
+    var fields = await getCustomFields();
+    var vals = l.custom_fields || l.custom || {};
+    var cfHtml = fields.length ? '<h3>Campos personalizados</h3><dl class="kv">' + fields.map(function (f) {
+      var v = vals[f.id] != null ? vals[f.id] : (vals[f.name] != null ? vals[f.name] : (l[f.name] || '—'));
+      return '<dt>' + esc(f.label || f.name) + '</dt><dd>' + esc(v) + '</dd>';
+    }).join('') + '</dl>' : '';
+    openModal('<div class="modal-head"><h2>' + esc(l.name || 'Sem nome') + '</h2><button class="btn btn-ghost btn-sm" onclick="document.getElementById(\'modal-backdrop\').remove()">Fechar</button></div>' +
+      '<p>' + stageBadge(l.stage) + '</p><dl class="kv">' +
+      '<dt>Telefone</dt><dd>' + esc(l.phone || '—') + '</dd><dt>E-mail</dt><dd>' + esc(l.email || '—') + '</dd>' +
+      '<dt>Origem</dt><dd>' + esc(l.source || l.origin || '—') + '</dd><dt>Campanha</dt><dd>' + esc(l.campaign || '—') + '</dd>' +
+      '<dt>Criado em</dt><dd>' + fmtDateTime(l.created_at) + '</dd><dt>Notas</dt><dd>' + esc(l.notes || '—') + '</dd></dl>' + cfHtml +
+      '<div class="actions mt"><button class="btn btn-outline" id="m-edit">Editar</button>' +
+      (l.phone ? '<a class="btn btn-gold" target="_blank" rel="noopener" href="https://wa.me/' + phoneDigits(l.phone) + '">Enviar pelo WhatsApp</a>' : '') +
+      '</div>');
+    $('#m-edit').addEventListener('click', function () { closeModal(); openLeadForm(l); });
+  }
+  function openLeadForm(lead) {
+    getCustomFields().then(function (fields) {
+      lead = lead || {};
+      openModal('<div class="modal-head"><h2>' + (lead.id ? 'Editar lead' : 'Novo lead') + '</h2><button class="btn btn-ghost btn-sm" onclick="document.getElementById(\'modal-backdrop\').remove()">Fechar</button></div>' +
+        '<form id="form-lead"><label>Nome<input name="name" required value="' + esc(lead.name || '') + '"></label>' +
+        '<div class="form-row"><label>Telefone<input name="phone" value="' + esc(lead.phone || '') + '"></label>' +
+        '<label>E-mail<input type="email" name="email" value="' + esc(lead.email || '') + '"></label></div>' +
+        '<div class="form-row"><label>Etapa<select name="stage">' + STAGES.map(function (s) { return '<option value="' + s[0] + '"' + ((lead.stage || 'novo') === s[0] ? ' selected' : '') + '>' + esc(s[1]) + '</option>'; }).join('') + '</select></label>' +
+        '<label>Origem<input name="source" value="' + esc(lead.source || lead.origin || '') + '" placeholder="Ex.: Meta Ads"></label></div>' +
+        '<label>Notas<textarea name="notes" rows="3">' + esc(lead.notes || '') + '</textarea></label>' +
+        (fields.length ? '<h3>Campos personalizados</h3>' + customFieldInputs(fields, lead) : '') +
+        '<button class="btn btn-gold" type="submit">' + (lead.id ? 'Guardar alterações' : 'Criar lead') + '</button></form>');
+      $('#form-lead').addEventListener('submit', async function (e) {
+        e.preventDefault(); var v = formValues(e.target); v.custom_fields = collectCustomFields(e.target, fields);
+        try {
+          if (lead.id) await put('/api/crm/leads/' + encodeURIComponent(lead.id), v);
+          else await post('/api/crm/leads', v);
+          closeModal(); toast(lead.id ? 'Lead atualizado.' : 'Lead criado.'); route();
+        } catch (err) { showError(err.message); }
+      });
+    });
+  }
+
+  async function renderLeads(viewEl) {
+    var leads = await get('/api/crm/leads');
+    var list = Array.isArray(leads) ? leads : (leads.leads || []);
+    var fields = await getCustomFields();
+    viewEl.innerHTML = viewHead('Leads', 'Todos os leads da empresa, com pesquisa e campos personalizados.', '<button class="btn btn-gold" id="btn-new-lead">Novo lead</button>') +
+      '<div class="card"><label style="margin-bottom:0">Pesquisar<input id="lead-search" placeholder="Pesquisa por nome, telefone ou e-mail…"></label></div>' +
+      '<div class="mt" id="leads-table">' + leadsTable(list, fields) + '</div>';
+    $('#btn-new-lead').addEventListener('click', function () { openLeadForm(null); });
+    $('#lead-search').addEventListener('input', function (e) {
+      var q = e.target.value.toLowerCase();
+      var filtered = list.filter(function (l) { return [l.name, l.phone, l.email].join(' ').toLowerCase().includes(q); });
+      $('#leads-table').innerHTML = leadsTable(filtered, fields);
+      bindLeadRows(viewEl);
+    });
+    bindLeadRows(viewEl);
+  }
+  function leadsTable(list, fields) {
+    if (!list.length) return emptyState('Ainda não há leads', 'Os leads das campanhas de formulário vão aparecer aqui. Cria um lead manualmente com o botão “Novo lead”.');
+    return '<div class="table-wrap"><table><thead><tr><th>Nome</th><th>Contacto</th><th>Etapa</th><th>Origem</th>' +
+      (fields || []).map(function (f) { return '<th>' + esc(f.label || f.name) + '</th>'; }).join('') +
+      '<th>Criado em</th><th>Ações</th></tr></thead><tbody>' +
+      list.map(function (l) {
+        var vals = l.custom_fields || l.custom || {};
+        return '<tr><td><strong>' + esc(l.name || 'Sem nome') + '</strong></td><td>' + esc(l.phone || '—') + '<br><span class="small muted">' + esc(l.email || '') + '</span></td>' +
+          '<td>' + stageBadge(l.stage) + '</td><td>' + esc(l.source || l.origin || '—') + '</td>' +
+          (fields || []).map(function (f) { var v = vals[f.id] != null ? vals[f.id] : (vals[f.name] != null ? vals[f.name] : (l[f.name] || '—')); return '<td>' + esc(v) + '</td>'; }).join('') +
+          '<td>' + fmtDate(l.created_at) + '</td><td><div class="actions">' +
+          '<button class="btn btn-sm" data-view-lead="' + esc(l.id) + '">Ver</button>' +
+          '<button class="btn btn-sm btn-outline" data-edit-lead="' + esc(l.id) + '">Editar</button>' +
+          '<button class="btn btn-sm btn-danger" data-del-lead="' + esc(l.id) + '">Eliminar</button></div></td></tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+  function bindLeadRows(viewEl) {
+    $all('[data-view-lead]', viewEl).forEach(function (b) { b.addEventListener('click', function () { openLeadDetail(b.dataset.viewLead); }); });
+    $all('[data-edit-lead]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        var leads = await get('/api/crm/leads'); var list = Array.isArray(leads) ? leads : (leads.leads || []);
+        var l = list.find(function (x) { return String(x.id) === String(b.dataset.editLead); });
+        if (l) openLeadForm(l);
+      });
+    });
+    $all('[data-del-lead]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        if (!confirm('Eliminar este lead? Esta ação não pode ser desfeita.')) return;
+        try { await del('/api/crm/leads/' + encodeURIComponent(b.dataset.delLead)); toast('Lead eliminado.'); route(); }
+        catch (e) { showError(e.message); }
+      });
+    });
+  }
+
+  /* ---------- Agenda (follow-ups) ---------- */
+  async function renderAgenda(viewEl) {
+    var items = await get('/api/crm/followups');
+    var list = Array.isArray(items) ? items : (items.followups || []);
+    var today = new Date(); today.setHours(0, 0, 0, 0);
+    function dayOf(v) { var d = new Date(v); d.setHours(0, 0, 0, 0); return d; }
+    var overdue = list.filter(function (f) { return !f.done && !f.completed && f.due_date && dayOf(f.due_date) < today; });
+    var todayL = list.filter(function (f) { return !f.done && !f.completed && f.due_date && dayOf(f.due_date).getTime() === today.getTime(); });
+    var tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1);
+    var tomorrowL = list.filter(function (f) { return !f.done && !f.completed && f.due_date && dayOf(f.due_date).getTime() === tomorrow.getTime(); });
+    var done = list.filter(function (f) { return f.done || f.completed; });
+    var leads = await get('/api/crm/leads').catch(function () { return []; });
+    var leadListArr = Array.isArray(leads) ? leads : (leads.leads || []);
+    viewEl.innerHTML = viewHead('Agenda', 'Follow-ups: em atraso, hoje, amanhã e concluídos.') +
+      '<div class="card"><h3>Novo follow-up</h3><form id="form-followup" class="form-row-3">' +
+      '<label>Lead<select name="lead_id"><option value="">— Sem lead associado —</option>' + leadListArr.map(function (l) { return '<option value="' + esc(l.id) + '">' + esc(l.name || 'Sem nome') + '</option>'; }).join('') + '</select></label>' +
+      '<label>Data<input type="date" name="due_date" required></label>' +
+      '<label>Título / nota<input name="title" required placeholder="Ex.: Ligar para confirmar visita"></label>' +
+      '<div><button class="btn btn-gold" type="submit">Criar follow-up</button></div></form></div>' +
+      '<div class="grid grid-2 mt">' +
+      '<div class="card"><h3>Em atraso (' + overdue.length + ')</h3>' + followupList(overdue, 'Nada em atraso.') + '</div>' +
+      '<div class="card"><h3>Hoje (' + todayL.length + ')</h3>' + followupList(todayL, 'Nada para hoje.') + '</div>' +
+      '<div class="card"><h3>Amanhã (' + tomorrowL.length + ')</h3>' + followupList(tomorrowL, 'Nada para amanhã.') + '</div>' +
+      '<div class="card"><h3>Concluídos (' + done.length + ')</h3>' + followupList(done, 'Ainda não há follow-ups concluídos.') + '</div></div>';
+    $('#form-followup').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/crm/followups', formValues(e.target)); toast('Follow-up criado.'); route(); } catch (err) { showError(err.message); }
+    });
+    $all('[data-done]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try { await post('/api/crm/followups/' + encodeURIComponent(b.dataset.done) + '/done', {}); toast('Follow-up concluído.'); route(); }
+        catch (e) { showError(e.message); }
+      });
+    });
+  }
+
+  /* ---------- Meta Ads ---------- */
+  async function renderMeta(viewEl) {
+    var meta = await get('/api/crm/meta').catch(function (e) { return null; });
+    var campaigns = await get('/api/crm/meta/campaigns').catch(function () { return []; });
+    var campList = Array.isArray(campaigns) ? campaigns : (campaigns.campaigns || []);
+    var syncLog = await get('/api/crm/meta/sync-log').catch(function () { return []; });
+    var logList = Array.isArray(syncLog) ? syncLog : (syncLog.log || syncLog.entries || []);
+    var m = (meta && (meta.meta || meta)) || {};
+    var mapping = m.field_mapping || m.mapping || {};
+    viewEl.innerHTML = viewHead('Meta Ads', 'Ligação com as campanhas de formulário do Meta e importação de leads.') +
+      '<div class="grid grid-2"><div class="card"><h3>Ligação do Meta</h3>' +
+      '<p>Estado: ' + (m.status ? '<span class="badge badge-green">' + esc(m.status) + '</span>' : '<span class="badge badge-grey">Sem ligação registada</span>') + '</p>' +
+      '<p class="small muted">Última sincronização: ' + fmtDateTime(m.last_sync || m.last_sync_at) + '</p>' +
+      '<form id="form-meta"><label>Conta de anúncios<input name="ad_account" value="' + esc(m.ad_account || m.ad_account_id || '') + '" placeholder="Ex.: act_123…"></label>' +
+      '<label>Nome da Página<input name="page_name" value="' + esc(m.page_name || '') + '"></label>' +
+      '<label>ID da Página<input name="page_id" value="' + esc(m.page_id || '') + '"></label>' +
+      '<label>Nome do formulário<input name="form_name" value="' + esc(m.form_name || '') + '"></label>' +
+      '<label>ID do formulário<input name="form_id" value="' + esc(m.form_id || '') + '"></label>' +
+      '<label>Mapeamento de campos (um por linha: campo do formulário = campo do CRM)<textarea name="field_mapping" rows="3" placeholder="nome = name&#10;telefone = phone">' + esc(typeof mapping === 'string' ? mapping : Object.keys(mapping).map(function (k) { return k + ' = ' + mapping[k]; }).join('\n')) + '</textarea></label>' +
+      '<button class="btn btn-gold" type="submit">Guardar ligação</button></form></div>' +
+      '<div><div class="card"><h3>Campanhas</h3>' +
+      (campList.length ? campList.map(function (c) { return '<div class="list-item"><span><strong>' + esc(c.name || 'Sem nome') + '</strong><br><span class="small muted">' + esc(c.status || '') + ' · ' + fmtDate(c.created_at) + '</span></span></div>'; }).join('') : emptyState('Ainda não há campanhas registadas', 'Regista a primeira campanha abaixo.')) +
+      '<form id="form-campaign" class="mt"><label>Nome da campanha<input name="name" required placeholder="Ex.: Casamentos"></label>' +
+      '<label>ID do formulário (se aplicável)<input name="form_id" placeholder=""></label>' +
+      '<button class="btn" type="submit">Registar campanha</button></form></div>' +
+      '<div class="card mt"><h3>Importar leads por CSV</h3><p class="small muted">Escolhe um ficheiro CSV exportado do Meta. O ficheiro é lido no navegador e as linhas são enviadas para o servidor. Colunas esperadas: nome, telefone, e-mail (e outras colunas do formulário).</p>' +
+      '<label> Ficheiro CSV<input type="file" id="csv-file" accept=".csv,text/csv"></label>' +
+      '<button class="btn" id="btn-import-csv" type="button">Importar CSV</button><p id="csv-status" class="small muted"></p></div></div></div>' +
+      '<div class="card mt"><h3>Registo de sincronizações</h3>' +
+      (logList.length ? '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Resultado</th><th>Leads</th></tr></thead><tbody>' +
+        logList.map(function (s) { return '<tr><td>' + fmtDateTime(s.created_at || s.date) + '</td><td>' + esc(s.status || s.result || '—') + '</td><td>' + esc(s.leads_count != null ? s.leads_count : (s.count != null ? s.count : '—')) + '</td></tr>'; }).join('') + '</tbody></table></div>'
+        : emptyState('Ainda não há sincronizações registadas', 'O registo aparece aqui quando houver uma sincronização.')) + '</div>';
+    $('#form-meta').addEventListener('submit', async function (e) {
+      e.preventDefault(); var v = formValues(e.target);
+      try { await put('/api/crm/meta', v); toast('Ligação do Meta guardada.'); route(); } catch (err) { showError(err.message); }
+    });
+    $('#form-campaign').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/crm/meta/campaigns', formValues(e.target)); toast('Campanha registada.'); route(); } catch (err) { showError(err.message); }
+    });
+    $('#btn-import-csv').addEventListener('click', async function () {
+      var file = $('#csv-file').files[0];
+      if (!file) { showError('Escolhe primeiro um ficheiro CSV.'); return; }
+      var text = await file.text();
+      var rows = parseCsv(text);
+      if (!rows.length) { showError('O ficheiro CSV não tem linhas válidas.'); return; }
+      $('#csv-status').textContent = 'A importar ' + rows.length + ' linha(s)…';
+      try { var r = await post('/api/crm/meta/import', { rows: rows }); $('#csv-status').textContent = 'Importação concluída: ' + (r.imported != null ? r.imported : rows.length) + ' linha(s) enviada(s).'; toast('Importação concluída.'); }
+      catch (err) { $('#csv-status').textContent = ''; showError(err.message); }
+    });
+  }
+  function parseCsv(text) {
+    var lines = text.split(/\r?\n/).filter(function (l) { return l.trim() !== ''; });
+    if (lines.length < 2) return [];
+    function splitLine(line) {
+      var out = [], cur = '', inQ = false;
+      for (var i = 0; i < line.length; i++) {
+        var ch = line[i];
+        if (ch === '"') { if (inQ && line[i + 1] === '"') { cur += '"'; i++; } else inQ = !inQ; }
+        else if (ch === ',' && !inQ) { out.push(cur); cur = ''; }
+        else cur += ch;
+      }
+      out.push(cur); return out.map(function (s) { return s.trim(); });
+    }
+    var headers = splitLine(lines[0]);
+    return lines.slice(1).map(function (line) {
+      var cells = splitLine(line); var row = {};
+      headers.forEach(function (h, i) { row[h] = cells[i] != null ? cells[i] : ''; });
+      return row;
+    });
+  }
+
+  /* ---------- Relatórios ---------- */
+  async function renderReports(viewEl) {
+    var campaigns = await get('/api/crm/meta/campaigns').catch(function () { return []; });
+    var campList = Array.isArray(campaigns) ? campaigns : (campaigns.campaigns || []);
+    viewEl.innerHTML = viewHead('Relatórios', 'Métricas das campanhas. Valores que o servidor não devolve aparecem como “—”.') +
+      '<div class="card"><form id="form-report" class="form-row-3">' +
+      '<label>Campanha<select name="campaign"><option value="">Todas</option>' + campList.map(function (c) { return '<option value="' + esc(c.id || c.name) + '">' + esc(c.name || c.id) + '</option>'; }).join('') + '</select></label>' +
+      '<label>De<input type="date" name="from"></label><label>Até<input type="date" name="to"></label>' +
+      '<div><button class="btn btn-gold" type="submit">Ver relatório</button> <button class="btn btn-outline" id="btn-export" type="button">Exportar CSV</button></div></form></div>' +
+      '<div id="report-result" class="mt">' + emptyState('Escolhe os filtros e carrega em “Ver relatório”', 'Nenhum relatório carregado ainda.') + '</div>';
+    var lastReport = null;
+    $('#form-report').addEventListener('submit', async function (e) {
+      e.preventDefault(); var v = formValues(e.target);
+      var qs = new URLSearchParams(); if (v.campaign) qs.set('campaign', v.campaign); if (v.from) qs.set('from', v.from); if (v.to) qs.set('to', v.to);
+      var box = $('#report-result'); box.innerHTML = loadingHtml('A carregar o relatório…');
+      try {
+        var r = await get('/api/crm/reports?' + qs.toString());
+        lastReport = r; box.innerHTML = reportHtml(r);
+      } catch (err) { box.innerHTML = '<p class="error-text">' + esc(err.message) + '</p>'; }
+    });
+    $('#btn-export').addEventListener('click', function () {
+      if (!lastReport) { showError('Carrega primeiro um relatório para exportar.'); return; }
+      var r = lastReport;
+      var rows = [['Métrica', 'Valor'], ['Gasto (spend)', r.spend != null ? r.spend : ''], ['Impressões', r.impressions != null ? r.impressions : ''], ['Cliques', r.clicks != null ? r.clicks : ''], ['CPM', r.cpm != null ? r.cpm : ''], ['CTR', r.ctr != null ? r.ctr : ''], ['Custo por lead', r.cost_per_lead != null ? r.cost_per_lead : ''], ['Contactados', r.contacted != null ? r.contacted : ''], ['Valor ganho', r.won_value != null ? r.won_value : ''], ['ROAS', r.roas != null ? r.roas : '']];
+      var csv = rows.map(function (row) { return row.map(function (c) { return '"' + String(c).replace(/"/g, '""') + '"'; }).join(','); }).join('\n');
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+      a.download = 'relatorio-workhub.csv'; a.click(); URL.revokeObjectURL(a.href);
+    });
+  }
+  function reportHtml(r) {
+    r = r || {};
+    function row(label, value, missing) {
+      var isMissing = value == null || value === '';
+      return '<div class="list-item"><span>' + esc(label) + '</span><span><strong>' + (isMissing ? '—' : esc(value)) + '</strong>' +
+        (isMissing ? '<br><span class="small muted">' + esc(missing) + '</span>' : '') + '</span></div>';
+    }
+    return '<div class="card"><h3>Métricas da campanha</h3>' +
+      row('Gasto', r.spend != null ? money(r.spend) : null, 'O servidor não devolveu o gasto desta campanha.') +
+      row('Impressões', r.impressions != null ? num(r.impressions) : null, 'O servidor não devolveu as impressões.') +
+      row('Cliques', r.clicks != null ? num(r.clicks) : null, 'O servidor não devolveu os cliques.') +
+      row('CPM', r.cpm != null ? money(r.cpm) : null, 'Não é possível calcular o CPM sem gasto e impressões.') +
+      row('CTR', r.ctr != null ? (Number(r.ctr).toLocaleString('pt-BR') + '%') : null, 'Não é possível calcular o CTR sem cliques e impressões.') +
+      row('Custo por lead', r.cost_per_lead != null ? money(r.cost_per_lead) : null, 'Não é possível calcular o custo por lead sem gasto e número de leads.') +
+      row('Contactados', r.contacted != null ? num(r.contacted) : null, 'O servidor não devolveu o número de leads contactados.') +
+      row('Valor ganho', r.won_value != null ? money(r.won_value) : null, 'O servidor não devolveu o valor das vendas realizadas.') +
+      row('ROAS', r.roas != null ? Number(r.roas).toLocaleString('pt-BR') : null, 'Não é possível calcular o ROAS sem valor ganho e gasto.') +
+      '</div><p class="small muted mt">“—” significa que o valor não foi devolvido pelo servidor ou não pode ser calculado com os dados disponíveis. Nenhum valor é estimado.</p>';
+  }
+
+  /* ---------- WhatsApp ---------- */
+  async function renderWhatsApp(viewEl) {
+    var convs = await get('/api/crm/whatsapp/conversations').catch(function () { return []; });
+    var convList = Array.isArray(convs) ? convs : (convs.conversations || []);
+    var replies = await get('/api/crm/whatsapp/quick-replies').catch(function () { return []; });
+    var replyList = Array.isArray(replies) ? replies : (replies.quick_replies || replies.replies || []);
+    var settings = await get('/api/crm/whatsapp/settings').catch(function () { return null; });
+    var s = (settings && (settings.settings || settings)) || {};
+    var official = s.status && String(s.status).toLowerCase() !== 'em preparação' && String(s.status).toLowerCase() !== 'em preparacao' && s.status !== 'none' && s.status !== 'not_connected';
+    viewEl.innerHTML = viewHead('WhatsApp', 'Conversas ligadas aos leads, histórico e respostas rápidas. O envio oficial dentro do CRM ainda não está ativo.') +
+      '<div class="grid grid-2"><div class="card"><h3>Conversas</h3>' +
+      (convList.length ? convList.map(function (c) { return '<div class="list-item"><span><strong>' + esc(c.lead_name || c.name || c.contact || 'Conversa') + '</strong><br><span class="small muted">' + esc(c.last_message || '') + ' · ' + fmtDateTime(c.updated_at || c.last_message_at) + '</span></span><button class="btn btn-sm" data-conv="' + esc(c.id) + '">Ver</button></div>'; }).join('') : emptyState('Ainda não há conversas', 'As conversas do WhatsApp ligadas aos leads vão aparecer aqui.')) +
+      '<form id="form-conv" class="mt"><label>Nova conversa — telefone ou nome do lead<input name="phone" required placeholder="+351 …"></label><button class="btn" type="submit">Criar conversa</button></form></div>' +
+      '<div><div class="card"><h3>Respostas rápidas</h3><div id="replies-list">' +
+      (replyList.length ? replyList.map(function (r) { return '<div class="list-item"><span><strong>' + esc(r.title || r.shortcut || '') + '</strong><br><span class="small muted">' + esc(r.text || r.message || '') + '</span></span><button class="btn btn-sm btn-danger" data-del-reply="' + esc(r.id) + '">Eliminar</button></div>'; }).join('') : emptyState('Ainda não há respostas rápidas', 'Cria a primeira resposta rápida abaixo.')) + '</div>' +
+      '<form id="form-reply" class="mt"><label>Título<input name="title" required></label><label>Texto<textarea name="text" rows="2" required></textarea></label><button class="btn" type="submit">Guardar resposta rápida</button></form></div>' +
+      '<div class="card mt"><h3>Definições</h3>' +
+      (official ? '<p>Estado: <span class="badge badge-green">' + esc(s.status) + '</span></p>' : '<p class="prep-note"><strong>Em preparação.</strong> O envio oficial de mensagens dentro do CRM (WhatsApp Business Platform) ainda não está ligado. Por agora, usa o botão “Enviar pelo WhatsApp”, que abre a conversa na aplicação do WhatsApp.</p>') +
+      '<form id="form-wa-settings"><label>Telefone<input name="phone" value="' + esc(s.phone || '') + '" placeholder="+351 …"></label>' +
+      '<label>ID da conta WhatsApp Business (WABA)<input name="waba_id" value="' + esc(s.waba_id || '') + '"></label>' +
+      '<label>ID do número de telefone<input name="phone_number_id" value="' + esc(s.phone_number_id || s.phone_id || '') + '"></label>' +
+      '<label>Estado<input name="status" value="' + esc(s.status || 'Em preparação') + '"></label>' +
+      '<button class="btn btn-gold" type="submit">Guardar definições</button></form></div></div></div>' +
+      '<div class="card mt" id="conv-detail">' + emptyState('Escolhe uma conversa', 'O histórico de mensagens aparece aqui.') + '</div>';
+    $('#form-conv').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/crm/whatsapp/conversations', formValues(e.target)); toast('Conversa criada.'); route(); } catch (err) { showError(err.message); }
+    });
+    $('#form-reply').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/crm/whatsapp/quick-replies', formValues(e.target)); toast('Resposta rápida guardada.'); route(); } catch (err) { showError(err.message); }
+    });
+    $('#form-wa-settings').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await put('/api/crm/whatsapp/settings', formValues(e.target)); toast('Definições guardadas.'); route(); } catch (err) { showError(err.message); }
+    });
+    $all('[data-del-reply]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try { await del('/api/crm/whatsapp/quick-replies/' + encodeURIComponent(b.dataset.delReply)); toast('Resposta rápida eliminada.'); route(); }
+        catch (e) { showError(e.message); }
+      });
+    });
+    $all('[data-conv]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () { await loadConversation(b.dataset.conv); });
+    });
+    async function loadConversation(id) {
+      var box = $('#conv-detail'); box.innerHTML = loadingHtml('A carregar a conversa…');
+      try {
+        var msgs = await get('/api/crm/whatsapp/conversations/' + encodeURIComponent(id) + '/messages');
+        var list = Array.isArray(msgs) ? msgs : (msgs.messages || []);
+        var conv = convList.find(function (c) { return String(c.id) === String(id); });
+        var phone = conv ? (conv.phone || conv.contact || '') : '';
+        box.innerHTML = '<h3>' + esc(conv ? (conv.lead_name || conv.name || 'Conversa') : 'Conversa') + '</h3>' +
+          (list.length ? list.map(function (m) { return '<div class="list-item"><span>' + esc(m.text || m.body || m.message || '') + '</span><span class="small muted">' + fmtDateTime(m.created_at) + '</span></div>'; }).join('') : emptyState('Ainda não há mensagens nesta conversa', 'O histórico aparece aqui quando houver mensagens.')) +
+          (phone ? '<div class="actions mt"><a class="btn btn-gold" target="_blank" rel="noopener" href="https://wa.me/' + phoneDigits(phone) + '">Enviar pelo WhatsApp</a></div>' : '') +
+          '<form id="form-msg" class="mt"><label>Registar mensagem no histórico<input name="text" required placeholder="Texto da mensagem enviada ou recebida"></label><button class="btn" type="submit">Registar mensagem</button></form>' +
+          '<p class="small muted">Este registo guarda a mensagem no histórico do CRM. Para enviar, usa o botão “Enviar pelo WhatsApp”, que abre a aplicação.</p>';
+        $('#form-msg').addEventListener('submit', async function (e) {
+          e.preventDefault();
+          try { await post('/api/crm/whatsapp/conversations/' + encodeURIComponent(id) + '/messages', formValues(e.target)); toast('Mensagem registada.'); loadConversation(id); }
+          catch (err) { showError(err.message); }
+        });
+      } catch (e) { box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
+    }
+  }
+
+  /* ---------- Empresa ---------- */
+  async function renderCompany(viewEl) {
+    var company = await get('/api/crm/company').catch(function () { return null; });
+    var c = (company && (company.company || company)) || session.company || {};
+    cachedFields = null;
+    var fields = await getCustomFields();
+    var team = await get('/api/crm/team').catch(function () { return []; });
+    var teamList = Array.isArray(team) ? team : (team.team || team.members || []);
+    viewEl.innerHTML = viewHead('Empresa', 'Dados da empresa e campos personalizados do CRM.') +
+      '<div class="grid grid-2"><div class="card"><h3>Dados da empresa</h3>' +
+      '<form id="form-company-client"><label>Nome da empresa<input name="name" required value="' + esc(c.name || '') + '"></label>' +
+      '<label>E-mail<input type="email" name="email" value="' + esc(c.email || '') + '"></label>' +
+      '<label>Telefone<input name="phone" value="' + esc(c.phone || '') + '"></label>' +
+      '<label>Segmento<input name="segment" value="' + esc(c.segment || '') + '"></label>' +
+      '<button class="btn btn-gold" type="submit">Guardar dados</button></form></div>' +
+      '<div class="card"><h3>Campos personalizados</h3><p class="small muted">Os campos aqui criados aparecem nos leads desta empresa e só nesta empresa.</p>' +
+      (fields.length ? fields.map(function (f) { return '<div class="list-item"><span><strong>' + esc(f.label || f.name) + '</strong><br><span class="small muted">' + esc(f.type || '') + '</span></span><button class="btn btn-sm btn-danger" data-del-field="' + esc(f.id) + '">Eliminar</button></div>'; }).join('') : emptyState('Ainda não há campos personalizados', 'Cria o primeiro campo abaixo — por exemplo, data da viagem ou nome do pet.')) +
+      '<form id="form-field" class="mt"><label>Nome do campo<input name="label" required placeholder="Ex.: Data da viagem"></label>' +
+      '<label>Tipo<select name="type"><option value="text">Texto</option><option value="date">Data</option><option value="number">Número</option></select></label>' +
+      '<button class="btn" type="submit">Criar campo</button></form></div></div>' +
+      '<div class="card mt"><h3>Equipa</h3>' +
+      (teamList.length ? teamList.map(function (m) { return '<div class="list-item"><span><strong>' + esc(m.name || m.email || 'Membro') + '</strong><br><span class="small muted">' + esc(m.role || m.email || '') + '</span></span></div>'; }).join('') : emptyState('Ainda não há membros na equipa', 'Adiciona o primeiro membro abaixo.')) +
+      '<form id="form-team" class="mt"><label>Nome<input name="name" required></label><label>E-mail<input type="email" name="email" required></label><label>Função<input name="role" placeholder="Ex.: Comercial"></label><button class="btn" type="submit">Adicionar membro</button></form></div>';
+    $('#form-company-client').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await put('/api/crm/company', formValues(e.target)); toast('Dados da empresa guardados.'); } catch (err) { showError(err.message); }
+    });
+    $('#form-field').addEventListener('submit', async function (e) {
+      e.preventDefault(); var v = formValues(e.target); v.name = v.label;
+      try { await post('/api/crm/custom-fields', v); cachedFields = null; toast('Campo personalizado criado.'); route(); } catch (err) { showError(err.message); }
+    });
+    $all('[data-del-field]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        if (!confirm('Eliminar este campo personalizado? Os valores já registados nesse campo deixam de ser mostrados.')) return;
+        try { await del('/api/crm/custom-fields/' + encodeURIComponent(b.dataset.delField)); cachedFields = null; toast('Campo eliminado.'); route(); }
+        catch (e) { showError(e.message); }
+      });
+    });
+    $('#form-team').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/crm/team', formValues(e.target)); toast('Membro adicionado à equipa.'); route(); } catch (err) { showError(err.message); }
+    });
+  }
+
+  /* ---------- Projetos ---------- */
+  async function renderProjects(viewEl) {
+    var projects = await get('/api/crm/projects').catch(function () { return []; });
+    var list = Array.isArray(projects) ? projects : (projects.projects || []);
+    var members = await get('/api/crm/internal-members').catch(function () { return []; });
+    var memberList = Array.isArray(members) ? members : (members.members || []);
+    viewEl.innerHTML = viewHead('Projetos', 'Projetos internos da agência: tarefas, modelos de onboarding e equipa interna.') +
+      '<div class="grid grid-2"><div class="card"><h3>Novo projeto</h3><form id="form-project">' +
+      '<label>Nome do projeto<input name="name" required placeholder="Ex.: Onboarding — Cliente X"></label>' +
+      '<label>Empresa / cliente<input name="company" placeholder=""></label>' +
+      '<label>Modelo de onboarding<select name="template"><option value="">— Sem modelo —</option>' + TEMPLATES.map(function (t) { return '<option value="' + t[0] + '">' + esc(t[1]) + '</option>'; }).join('') + '</select></label>' +
+      '<button class="btn btn-gold" type="submit">Criar projeto</button></form>' +
+      '<p class="form-hint">Os modelos criam as tarefas de onboarding de tráfego pago, social media, landing page ou audiovisual.</p></div>' +
+      '<div class="card"><h3>Equipa interna</h3>' +
+      (memberList.length ? memberList.map(function (m) { return '<div class="list-item"><span><strong>' + esc(m.name || m.email || 'Membro') + '</strong><br><span class="small muted">' + esc(m.role || m.email || '') + '</span></span></div>'; }).join('') : emptyState('Ainda não há membros internos registados', 'Adiciona o primeiro membro interno abaixo.')) +
+      '<form id="form-member" class="mt"><label>Nome<input name="name" required></label><label>Função<input name="role" placeholder="Ex.: Gestor de tráfego"></label><button class="btn" type="submit">Adicionar membro interno</button></form></div></div>' +
+      '<h2>Minhas tarefas</h2><div id="my-tasks">' + loadingHtml('A carregar as tarefas…') + '</div>' +
+      '<h2>Projetos</h2><div id="projects-list">' +
+      (list.length ? list.map(projectCard).join('') : emptyState('Ainda não há projetos', 'Cria o primeiro projeto no formulário acima.')) + '</div>';
+    $('#form-project').addEventListener('submit', async function (e) {
+      e.preventDefault(); var v = formValues(e.target);
+      try {
+        var created = await post('/api/crm/projects', v);
+        var pid = (created && (created.project || created)) ? (created.project || created).id : null;
+        if (v.template && pid) await post('/api/crm/projects/' + encodeURIComponent(pid) + '/apply-template', { template: v.template });
+        toast('Projeto criado.'); route();
+      } catch (err) { showError(err.message); }
+    });
+    $('#form-member').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/crm/internal-members', formValues(e.target)); toast('Membro interno adicionado.'); route(); } catch (err) { showError(err.message); }
+    });
+    // Minhas tarefas: agrega as tarefas de todos os projetos
+    try {
+      var all = [];
+      for (var i = 0; i < list.length; i++) {
+        var t = await get('/api/crm/projects/' + encodeURIComponent(list[i].id) + '/tasks').catch(function () { return []; });
+        var arr = Array.isArray(t) ? t : (t.tasks || []);
+        arr.forEach(function (task) { task._project = list[i].name; task._pid = list[i].id; all.push(task); });
+      }
+      var mine = all.filter(function (t) { return t.status !== 'done'; });
+      $('#my-tasks').innerHTML = mine.length ? mine.map(function (t) {
+        return '<div class="list-item"><span><strong>' + esc(t.title || t.name || 'Tarefa') + '</strong><br><span class="small muted">' + esc(t._project || '') + ' · ' + esc(TASK_LABEL[t.status] || t.status || '') + '</span></span>' +
+          '<select data-task-status data-pid="' + esc(t._pid) + '" data-tid="' + esc(t.id) + '">' + TASK_STATUSES.map(function (s) { return '<option value="' + s[0] + '"' + (t.status === s[0] ? ' selected' : '') + '>' + esc(s[1]) + '</option>'; }).join('') + '</select></div>';
+      }).join('') : emptyState('Sem tarefas pendentes', 'Não há tarefas por concluir nos projetos.');
+    } catch (e) { $('#my-tasks').innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
+    $all('[data-task-status]', viewEl).forEach(function (sel) {
+      sel.addEventListener('change', async function () {
+        try { await post('/api/crm/projects/' + encodeURIComponent(sel.dataset.pid) + '/tasks/' + encodeURIComponent(sel.dataset.tid) + '/status', { status: sel.value }); toast('Tarefa atualizada.'); }
+        catch (err) { showError(err.message); }
+      });
+    });
+    $all('[data-project]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () { await loadProjectTasks(b.dataset.project); });
+    });
+    $all('[data-apply-template]', viewEl).forEach(function (sel) {
+      sel.addEventListener('change', async function () {
+        if (!sel.value) return;
+        try { await post('/api/crm/projects/' + encodeURIComponent(sel.dataset.applyTemplate) + '/apply-template', { template: sel.value }); toast('Modelo aplicado ao projeto.'); route(); }
+        catch (err) { showError(err.message); sel.value = ''; }
+      });
+    });
+  }
+  function projectCard(p) {
+    return '<div class="card mt"><div class="list-item"><span><strong>' + esc(p.name || 'Projeto') + '</strong><br><span class="small muted">' + esc(p.company || p.client || '') + ' · ' + esc(p.status || '') + '</span></span>' +
+      '<span><select data-apply-template="' + esc(p.id) + '" aria-label="Aplicar modelo"><option value="">Aplicar modelo…</option>' + TEMPLATES.map(function (t) { return '<option value="' + t[0] + '">' + esc(t[1]) + '</option>'; }).join('') + '</select> ' +
+      '<button class="btn btn-sm" data-project="' + esc(p.id) + '">Ver tarefas</button></span></div>' +
+      '<div id="tasks-' + esc(p.id) + '"></div></div>';
+  }
+  async function loadProjectTasks(pid) {
+    var box = $('#tasks-' + CSS.escape(pid)) || document.getElementById('tasks-' + pid);
+    if (!box) return;
+    box.innerHTML = loadingHtml('A carregar as tarefas…');
+    try {
+      var t = await get('/api/crm/projects/' + encodeURIComponent(pid) + '/tasks');
+      var arr = Array.isArray(t) ? t : (t.tasks || []);
+      box.innerHTML = '<div class="kanban mt">' + TASK_STATUSES.map(function (st) {
+        var col = arr.filter(function (x) { return (x.status || 'todo') === st[0]; });
+        return '<div class="kanban-col"><h3>' + esc(st[1]) + ' <span>' + col.length + '</span></h3>' +
+          col.map(function (task) { return '<div class="kanban-card"><strong>' + esc(task.title || task.name || 'Tarefa') + '</strong><br><span class="small muted">' + esc(task.assignee || task.owner || '') + ' · ' + fmtDate(task.due_date) + '</span></div>'; }).join('') + '</div>';
+      }).join('') + '</div>' +
+        '<form class="inline-form mt" data-new-task="' + esc(pid) + '"><label>Nova tarefa<input name="title" required placeholder="Ex.: Criar conta de anúncios"></label><label>Responsável<input name="assignee" placeholder=""></label><button class="btn" type="submit">Adicionar tarefa</button></form>';
+      var f = box.querySelector('[data-new-task]');
+      f.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        try { await post('/api/crm/projects/' + encodeURIComponent(pid) + '/tasks', formValues(f)); toast('Tarefa adicionada.'); loadProjectTasks(pid); }
+        catch (err) { showError(err.message); }
+      });
+    } catch (e) { box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
+  }
+
+  /* ---------- Arranque / login ---------- */
+  function bindLogin() {
+    $all('.login-tab').forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        $all('.login-tab').forEach(function (t) { t.classList.remove('active'); });
+        tab.classList.add('active');
+        $('#form-login-client').hidden = tab.dataset.tab !== 'client';
+        $('#form-login-owner').hidden = tab.dataset.tab !== 'owner';
+        $('#login-error').hidden = true;
+      });
+    });
+    $('#form-login-client').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var v = formValues(e.target); var err = $('#login-error');
+      try {
+        var r = await post('/api/auth/client', { email: v.email, code: v.code });
+        saveToken(r.token, r.scope || 'client', r.company || null);
+        showShell();
+      } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    });
+    $('#form-login-owner').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var v = formValues(e.target); var err = $('#login-error');
+      try {
+        var r = await post('/api/auth/owner', { pin: v.pin });
+        saveToken(r.token, r.scope || 'owner', null);
+        showShell();
+      } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    });
+    $('#btn-logout').addEventListener('click', logout);
+    $('#sidebar-toggle').addEventListener('click', function () {
+      var sb = $('#sidebar'); var open = sb.classList.toggle('open');
+      $('#sidebar-backdrop').hidden = !open;
+    });
+    $('#sidebar-backdrop').addEventListener('click', closeSidebarMobile);
+    window.addEventListener('hashchange', route);
+  }
+
+  async function init() {
+    bindLogin();
+    // Verificação de disponibilidade (não bloqueia o login se falhar: mostra o erro no ecrã de login)
+    try { await get('/health'); } catch (e) {
+      var err = $('#login-error');
+      err.textContent = 'O servidor não está acessível neste momento (' + e.message + '). O início de sessão pode falhar.';
+      err.hidden = false;
+    }
+    if (loadStoredSession()) {
+      var ok = await checkMe();
+      if (ok) { showShell(); return; }
+      clearSession();
+    }
+    showLogin();
+  }
+  document.addEventListener('DOMContentLoaded', init);
+})();
