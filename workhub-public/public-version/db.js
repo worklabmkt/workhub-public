@@ -64,12 +64,31 @@ const COLUMNS = {
     page_id: 'TEXT', form_name: 'TEXT', form_id: 'TEXT',
     field_mapping: 'JSONB NOT NULL DEFAULT \'{}\'', status: 'TEXT',
     last_sync_at: 'TEXT',
+    // Ligação OAuth com o Facebook (ver server.js — secção Meta OAuth).
+    facebook_user_id: 'TEXT', facebook_user_name: 'TEXT',
+    connected_at: 'TEXT', oauth_status: 'TEXT',
   },
   meta_campaigns: {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', name: 'TEXT NOT NULL',
     spend: 'NUMERIC NOT NULL DEFAULT 0', impressions: 'INTEGER NOT NULL DEFAULT 0',
     clicks: 'INTEGER NOT NULL DEFAULT 0', leads_count: 'INTEGER NOT NULL DEFAULT 0',
     start_date: 'TEXT', end_date: 'TEXT',
+    meta_campaign_id: 'TEXT', reach: 'INTEGER NOT NULL DEFAULT 0',
+    status: 'TEXT', updated_at: 'TEXT',
+  },
+  // Token de acesso do Facebook por empresa (OAuth). O token NUNCA é
+  // devolvido ao frontend: fica encriptado (AES-256-GCM) no servidor.
+  meta_oauth_tokens: {
+    company_id: 'TEXT PRIMARY KEY', access_token_encrypted: 'TEXT',
+    token_expires_at: 'TEXT', scopes: 'TEXT',
+    facebook_user_id: 'TEXT', facebook_user_name: 'TEXT',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  // Token de acesso da Página por empresa (para o webhook leadgen e para
+  // ler os leads do formulário). Também encriptado.
+  meta_page_tokens: {
+    id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', page_id: 'TEXT NOT NULL',
+    page_name: 'TEXT', access_token_encrypted: 'TEXT', created_at: 'TEXT NOT NULL',
   },
   meta_sync_log: {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', kind: 'TEXT',
@@ -155,7 +174,7 @@ const COLUMNS = {
 const TABLES = Object.keys(COLUMNS);
 const JSONB_COLS = new Set(['custom_fields', 'field_mapping', 'details']);
 const NUMERIC_COLS = new Set(['spend']);
-const INT_COLS = new Set(['impressions', 'clicks', 'leads_count', 'received', 'imported', 'duplicates', 'invalid', 'value_cents', 'amount_cents', 'months']);
+const INT_COLS = new Set(['impressions', 'clicks', 'leads_count', 'reach', 'received', 'imported', 'duplicates', 'invalid', 'value_cents', 'amount_cents', 'months']);
 const BOOL_COLS = new Set(['done', 'paid', 'active']);
 
 function nowIso() { return new Date().toISOString(); }
@@ -184,6 +203,15 @@ async function initPostgres() {
   // Valor por lead e responsável (equipa) — Dashboard do cliente como no Muse.
   await pool.query('ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "value_cents" INTEGER NOT NULL DEFAULT 0');
   await pool.query('ALTER TABLE "leads" ADD COLUMN IF NOT EXISTS "assigned_to" TEXT');
+  // Ligação OAuth com o Facebook — colunas novas da Meta.
+  await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "facebook_user_id" TEXT');
+  await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "facebook_user_name" TEXT');
+  await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "connected_at" TEXT');
+  await pool.query('ALTER TABLE "meta_configs" ADD COLUMN IF NOT EXISTS "oauth_status" TEXT');
+  await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "meta_campaign_id" TEXT');
+  await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "reach" INTEGER NOT NULL DEFAULT 0');
+  await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "status" TEXT');
+  await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "updated_at" TEXT');
 }
 
 function pgRow(table, row) {
@@ -293,20 +321,20 @@ async function findOne(table, where = {}) {
 
 async function get(table, id) {
   if (usePostgres) {
-    const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+    const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
       ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
     const res = await pool.query(`SELECT * FROM "${table}" WHERE "${pk}" = $1`, [id]);
     return pgRow(table, res.rows[0]);
   }
   const data = loadJson();
-  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
     ? 'company_id' : 'id';
   return jsonRow(table, data[table].find((r) => r[pk] === id) || null);
 }
 
 async function insert(table, row) {
   const record = { ...row };
-  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
     ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
   if (!record[pk]) record[pk] = newId();
   if (pk !== 'id') delete record.id; // sessions/company_access/etc. não têm coluna id própria
@@ -339,7 +367,7 @@ async function update(table, id, patch) {
   if (table === 'leads') delete changes.company_id;
 
   if (usePostgres) {
-    const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+    const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
       ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
     const cols = Object.keys(changes);
     if (!cols.length) return get(table, id);
@@ -351,7 +379,7 @@ async function update(table, id, patch) {
     return pgRow(table, res.rows[0]);
   }
   const data = loadJson();
-  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
     ? 'company_id' : 'id';
   const row = data[table].find((r) => r[pk] === id);
   if (!row) return null;
@@ -371,13 +399,13 @@ async function upsert(table, keyField, row) {
 
 async function remove(table, id) {
   if (usePostgres) {
-    const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+    const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
       ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
     await pool.query(`DELETE FROM "${table}" WHERE "${pk}" = $1`, [id]);
     return true;
   }
   const data = loadJson();
-  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
+  const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
     ? 'company_id' : 'id';
   data[table] = data[table].filter((r) => r[pk] !== id);
   saveJson();
