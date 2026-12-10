@@ -185,6 +185,7 @@ async function ownerCompanySummaries(companies, allLeads) {
     out.push({
       id: c.id, name: c.name, contact_name: c.contact_name || '', email: c.email || '',
       status: c.status || 'active',
+      status_reason: c.status_reason || null, status_reason_at: c.status_reason_at || null,
       leads_count: leads.filter((l) => l.company_id === c.id).length,
       // A versão pública não guarda valor por lead: em aberto/ganhos são
       // R$ 0,00 até existir um campo de valor no lead. Nunca inventar.
@@ -207,6 +208,61 @@ function auditDetail(a) {
   const keys = Object.keys(d);
   if (!keys.length) return '';
   return keys.map((k) => k + ': ' + d[k]).join(' · ');
+}
+
+// --- Contrato da API do dono (como no WorkHub do Muse) ----------------------
+// Financeiro e contratos aceitam/devolvem valores em R$ (amount), type
+// receita/despesa, date (vencimento), company (empresa) e contract_id.
+// Os campos antigos (amount_cents/kind/due_date/company_id/title/value_cents)
+// são mantidos na resposta por compatibilidade.
+function toCents(amount) {
+  const n = Number(String(amount == null ? '' : amount).replace(',', '.'));
+  return Number.isFinite(n) ? Math.round(n * 100) : NaN;
+}
+function mapContractStatus(s) {
+  const v = String(s || '').trim().toLowerCase();
+  if (['active', 'ativo', 'activa', 'ativa'].includes(v)) return 'active';
+  if (['paused', 'pausado', 'pausa'].includes(v)) return 'paused';
+  if (['closed', 'encerrado', 'terminado', 'fechado'].includes(v)) return 'closed';
+  return null;
+}
+async function resolveCompanyId(company) {
+  if (!company) return null;
+  const byId = await db.get('companies', String(company)).catch(() => null);
+  if (byId) return byId.id;
+  const all = await db.list('companies');
+  const byName = all.find((c) => String(c.name || '').trim().toLowerCase() === String(company).trim().toLowerCase());
+  return byName ? byName.id : null;
+}
+function enrichFinanceEntry(e, companiesById, contractsById) {
+  const cents = Number(e.amount_cents) || 0;
+  const contract = e.contract_id ? contractsById[e.contract_id] : null;
+  const company = e.company_id ? companiesById[e.company_id] : (contract && contract.company_id ? companiesById[contract.company_id] : null);
+  return {
+    ...e,
+    amount: cents / 100,
+    type: e.kind === 'payable' ? 'despesa' : 'receita',
+    date: e.due_date || null,
+    company: company ? company.name : null,
+    company_name: company ? company.name : null,
+    contract_name: contract ? (contract.title || null) : null,
+    contract_id: e.contract_id || null,
+  };
+}
+function enrichContract(c, companiesById) {
+  const company = c.company_id ? companiesById[c.company_id] : null;
+  return {
+    ...c,
+    company: company ? company.name : null,
+    company_name: company ? company.name : null,
+    company_id: c.company_id || null,
+    service: c.title || null,
+    amount: (Number(c.value_cents) || 0) / 100,
+    start_date: c.start_date || null,
+    months: c.months != null ? Number(c.months) : null,
+    notes: c.notes || null,
+    status: c.status || 'active',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -474,25 +530,121 @@ async function handleRequest(req, res) {
         company_list: summaries,
       });
     }
-    // GET/POST /api/owner/finance
+    // GET/POST /api/owner/finance — contrato do Muse: amount (R$), type
+    // receita/despesa, date (vencimento), company, contract_id.
     if (pathname === '/api/owner/finance') {
-      if (method === 'GET') return sendJson(res, 200, { ok: true, finance: await db.list('finance_entries') });
+      if (method === 'GET') {
+        const [entries, companies, contracts] = await Promise.all([db.list('finance_entries'), db.list('companies'), db.list('contracts')]);
+        const companiesById = Object.fromEntries(companies.map((c) => [c.id, c]));
+        const contractsById = Object.fromEntries(contracts.map((c) => [c.id, c]));
+        return sendJson(res, 200, { ok: true, finance: entries.map((e) => enrichFinanceEntry(e, companiesById, contractsById)) });
+      }
       if (method === 'POST') {
-        if (!body.description || body.amount_cents === undefined) return sendError(res, 400, 'description e amount_cents são obrigatórios.');
-        if (body.kind && !['receivable', 'payable'].includes(body.kind)) return sendError(res, 400, 'kind deve ser receivable ou payable.');
-        const entry = await db.insert('finance_entries', { company_id: body.company_id || null, kind: body.kind || 'receivable', description: body.description, amount_cents: Number(body.amount_cents), due_date: body.due_date || null, paid: Boolean(body.paid) });
-        await db.audit('owner', 'criar_financeiro', body.company_id || null, { id: entry.id });
-        return sendJson(res, 201, { ok: true, finance: entry });
+        const amountCents = body.amount_cents !== undefined ? Number(body.amount_cents) : toCents(body.amount);
+        if (!body.description || !Number.isFinite(amountCents)) return sendError(res, 400, 'description e amount são obrigatórios.');
+        const kind = body.kind === 'payable' || body.type === 'despesa' ? 'payable'
+          : body.kind === 'receivable' || body.type === 'receita' ? 'receivable'
+          : body.kind && ['receivable', 'payable'].includes(body.kind) ? body.kind : 'receivable';
+        let contractId = body.contract_id || null;
+        let companyId = body.company_id || null;
+        if (!companyId && body.company) companyId = await resolveCompanyId(body.company);
+        if (contractId) {
+          const contract = await db.get('contracts', contractId).catch(() => null);
+          if (!contract) return sendError(res, 400, 'Contrato não encontrado.');
+          if (!companyId && contract.company_id) companyId = contract.company_id;
+        }
+        const entry = await db.insert('finance_entries', { company_id: companyId, contract_id: contractId, kind, description: body.description, amount_cents: amountCents, due_date: body.due_date || body.date || null, paid: Boolean(body.paid) });
+        await db.audit('owner', 'criar_financeiro', companyId, { id: entry.id });
+        const [companies, contracts] = await Promise.all([db.list('companies'), db.list('contracts')]);
+        return sendJson(res, 201, { ok: true, finance: enrichFinanceEntry(entry, Object.fromEntries(companies.map((c) => [c.id, c])), Object.fromEntries(contracts.map((c) => [c.id, c]))) });
       }
     }
-    // GET/POST /api/owner/contracts
+    // PUT/DELETE /api/owner/finance/:id — marcar pago/pendente e apagar.
+    if (parts.length === 4 && parts[2] === 'finance' && parts[3]) {
+      const entry = await db.get('finance_entries', parts[3]);
+      if (!entry) return sendError(res, 404, 'Lançamento não encontrado.');
+      if (method === 'PUT') {
+        const patch = {};
+        if (body.paid !== undefined) patch.paid = Boolean(body.paid);
+        if (body.description !== undefined) patch.description = body.description;
+        if (body.amount !== undefined || body.amount_cents !== undefined) {
+          const cents = body.amount_cents !== undefined ? Number(body.amount_cents) : toCents(body.amount);
+          if (!Number.isFinite(cents)) return sendError(res, 400, 'amount inválido.');
+          patch.amount_cents = cents;
+        }
+        if (body.date !== undefined || body.due_date !== undefined) patch.due_date = body.due_date || body.date || null;
+        const updated = await db.update('finance_entries', parts[3], patch);
+        await db.audit('owner', 'atualizar_financeiro', updated.company_id || null, { id: updated.id });
+        return sendJson(res, 200, { ok: true, finance: updated });
+      }
+      if (method === 'DELETE') {
+        await db.remove('finance_entries', parts[3]);
+        await db.audit('owner', 'remover_financeiro', entry.company_id || null, { id: entry.id });
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    // GET/POST /api/owner/contracts — contrato do Muse: company (empresa),
+    // service, amount (valor mensal em R$), start_date, months, notes, status.
     if (pathname === '/api/owner/contracts') {
-      if (method === 'GET') return sendJson(res, 200, { ok: true, contracts: await db.list('contracts') });
+      if (method === 'GET') {
+        const [contracts, companies] = await Promise.all([db.list('contracts'), db.list('companies')]);
+        const companiesById = Object.fromEntries(companies.map((c) => [c.id, c]));
+        return sendJson(res, 200, { ok: true, contracts: contracts.map((c) => enrichContract(c, companiesById)) });
+      }
       if (method === 'POST') {
-        if (!body.title || body.value_cents === undefined) return sendError(res, 400, 'title e value_cents são obrigatórios.');
-        const contract = await db.insert('contracts', { company_id: body.company_id || null, title: body.title, value_cents: Number(body.value_cents), months: body.months ? Number(body.months) : null, status: body.status || 'active' });
-        await db.audit('owner', 'criar_contrato', body.company_id || null, { id: contract.id });
-        return sendJson(res, 201, { ok: true, contract });
+        const companyId = body.company_id ? await resolveCompanyId(body.company_id) : (body.company ? await resolveCompanyId(body.company) : null);
+        if (!companyId) return sendError(res, 400, 'company (empresa) é obrigatória.');
+        const amountCents = body.value_cents !== undefined ? Number(body.value_cents) : toCents(body.amount);
+        if (!Number.isFinite(amountCents)) return sendError(res, 400, 'amount inválido.');
+        const status = mapContractStatus(body.status) || 'active';
+        const contract = await db.insert('contracts', {
+          company_id: companyId,
+          title: body.service || body.title || '',
+          value_cents: amountCents,
+          months: body.months !== undefined && body.months !== '' && body.months !== null ? Number(body.months) : null,
+          status,
+          start_date: body.start_date || null,
+          notes: body.notes || null,
+        });
+        await db.audit('owner', 'criar_contrato', companyId, { id: contract.id });
+        const companies = await db.list('companies');
+        return sendJson(res, 201, { ok: true, contract: enrichContract(contract, Object.fromEntries(companies.map((c) => [c.id, c]))) });
+      }
+    }
+    // PUT/DELETE /api/owner/contracts/:id
+    if (parts.length === 4 && parts[2] === 'contracts' && parts[3]) {
+      const contract = await db.get('contracts', parts[3]);
+      if (!contract) return sendError(res, 404, 'Contrato não encontrado.');
+      if (method === 'PUT') {
+        const patch = {};
+        if (body.company || body.company_id) {
+          const cid = await resolveCompanyId(body.company_id || body.company);
+          if (!cid) return sendError(res, 400, 'company (empresa) não encontrada.');
+          patch.company_id = cid;
+        }
+        if (body.service !== undefined || body.title !== undefined) patch.title = body.service || body.title || '';
+        if (body.amount !== undefined || body.value_cents !== undefined) {
+          const cents = body.value_cents !== undefined ? Number(body.value_cents) : toCents(body.amount);
+          if (!Number.isFinite(cents)) return sendError(res, 400, 'amount inválido.');
+          patch.value_cents = cents;
+        }
+        if (body.months !== undefined) patch.months = (body.months === '' || body.months === null) ? null : Number(body.months);
+        if (body.start_date !== undefined) patch.start_date = body.start_date || null;
+        if (body.notes !== undefined) patch.notes = body.notes || null;
+        if (body.status !== undefined) {
+          const st = mapContractStatus(body.status);
+          if (!st) return sendError(res, 400, 'status inválido.');
+          patch.status = st;
+        }
+        const updated = await db.update('contracts', parts[3], patch);
+        await db.audit('owner', 'atualizar_contrato', updated.company_id || null, { id: updated.id });
+        const companies = await db.list('companies');
+        return sendJson(res, 200, { ok: true, contract: enrichContract(updated, Object.fromEntries(companies.map((c) => [c.id, c]))) });
+      }
+      if (method === 'DELETE') {
+        await db.remove('contracts', parts[3]);
+        await db.audit('owner', 'remover_contrato', contract.company_id || null, { id: contract.id });
+        return sendJson(res, 200, { ok: true });
       }
     }
     // GET /api/owner/audit
@@ -506,15 +658,41 @@ async function handleRequest(req, res) {
         })),
       });
     }
-    // POST /api/owner/companies/:id/access
-    if (method === 'POST' && parts.length === 5 && parts[2] === 'companies' && parts[4] === 'access') {
+    // GET/POST /api/owner/companies/:id/access
+    if (parts.length === 5 && parts[2] === 'companies' && parts[4] === 'access') {
       const companyId = parts[3];
       const company = await db.get('companies', companyId);
       if (!company) return sendError(res, 404, 'Empresa não encontrada.');
-      if (!body.email || !body.code) return sendError(res, 400, 'email e code são obrigatórios.');
-      await db.setCompanyAccess(companyId, { email: String(body.email).trim().toLowerCase(), code_hash: hashSecret(body.code), active: body.active !== false });
-      await db.audit('owner', 'definir_acesso_empresa', companyId, { email: body.email });
-      return sendJson(res, 200, { ok: true, message: 'Código de acesso definido.' });
+      if (method === 'GET') {
+        const access = await db.getCompanyAccess(companyId);
+        return sendJson(res, 200, { ok: true, access: access ? { email: access.email || company.email || '', active: Boolean(access.active) } : null });
+      }
+      if (method === 'POST') {
+        const existing = await db.getCompanyAccess(companyId);
+        // Sem código: só atualiza e-mail/estado do acesso que já existe
+        // (ativar/desativar sem redefinir o código).
+        if (!body.code) {
+          if (!existing) return sendError(res, 400, 'email e code são obrigatórios para definir o acesso pela primeira vez.');
+          await db.setCompanyAccess(companyId, { email: String(body.email || existing.email).trim().toLowerCase(), code_hash: existing.code_hash, active: body.active !== false });
+          await db.audit('owner', body.active === false ? 'desativar_acesso_empresa' : 'reativar_acesso_empresa', companyId, { email: body.email || existing.email });
+          return sendJson(res, 200, { ok: true, message: 'Acesso do cliente atualizado.' });
+        }
+        if (!body.email) return sendError(res, 400, 'email e code são obrigatórios.');
+        await db.setCompanyAccess(companyId, { email: String(body.email).trim().toLowerCase(), code_hash: hashSecret(body.code), active: body.active !== false });
+        await db.audit('owner', 'definir_acesso_empresa', companyId, { email: body.email });
+        return sendJson(res, 200, { ok: true, message: 'Código de acesso definido.' });
+      }
+    }
+    // POST /api/owner/companies/:id/open — o dono abre o CRM da empresa
+    // (impersonação): cria uma sessão de cliente para essa empresa.
+    if (method === 'POST' && parts.length === 5 && parts[2] === 'companies' && parts[4] === 'open') {
+      const companyId = parts[3];
+      const company = await db.get('companies', companyId);
+      if (!company) return sendError(res, 404, 'Empresa não encontrada.');
+      if (company.status === 'suspended' || company.status === 'closed') return sendError(res, 403, 'Empresa suspensa ou encerrada: o CRM não pode ser aberto.');
+      const { token, expiresAt } = await createSession('client', companyId);
+      await db.audit('owner', 'abrir_crm_empresa', companyId, { name: company.name });
+      return sendJson(res, 200, { ok: true, token, expires_at: expiresAt, scope: 'client', company: publicCompany(company) });
     }
     // /api/owner/companies (lista e criação)
     if (pathname === '/api/owner/companies') {
@@ -542,11 +720,38 @@ async function handleRequest(req, res) {
           if (!COMPANY_STATUSES.includes(body.status)) return sendError(res, 400, 'status inválido.');
           patch.status = body.status;
         }
+        if (body.status_reason !== undefined) patch.status_reason = body.status_reason || null;
+        if (body.status_reason_at !== undefined) patch.status_reason_at = body.status_reason_at || null;
+        if (patch.status_reason && !patch.status_reason_at) patch.status_reason_at = new Date().toISOString();
         const updated = await db.update('companies', companyId, patch);
         await db.audit('owner', 'atualizar_empresa', companyId, patch);
         return sendJson(res, 200, { ok: true, company: publicCompany(updated) });
       }
       if (method === 'DELETE') {
+        // Remover a empresa e o CRM dela: apaga os dados da empresa em
+        // todas as tabelas (leads, follow-ups, equipa, Meta, WhatsApp,
+        // contratos, financeiro, projetos e acesso do cliente).
+        const related = ['leads', 'followups', 'team_members', 'meta_campaigns', 'meta_sync_log', 'custom_fields', 'whatsapp_quick_replies', 'projects'];
+        const projectIds = new Set((await db.list('projects', { company_id: companyId }).catch(() => [])).map((p) => p.id));
+        for (const table of related) {
+          const rows = await db.list(table, { company_id: companyId }).catch(() => []);
+          for (const row of rows) await db.remove(table, row.id);
+        }
+        const convs = await db.list('whatsapp_conversations', { company_id: companyId }).catch(() => []);
+        for (const conv of convs) {
+          const msgs = await db.list('whatsapp_messages', { conversation_id: conv.id }).catch(() => []);
+          for (const m of msgs) await db.remove('whatsapp_messages', m.id);
+          await db.remove('whatsapp_conversations', conv.id);
+        }
+        const tasks = await db.list('tasks').catch(() => []);
+        for (const t of tasks) if (projectIds.has(t.project_id)) await db.remove('tasks', t.id);
+        await db.remove('meta_configs', companyId).catch(() => {});
+        await db.remove('whatsapp_settings', companyId).catch(() => {});
+        await db.remove('company_access', companyId).catch(() => {});
+        const contracts = await db.list('contracts', { company_id: companyId }).catch(() => []);
+        for (const ct of contracts) await db.remove('contracts', ct.id);
+        const finance = await db.list('finance_entries', { company_id: companyId }).catch(() => []);
+        for (const f of finance) await db.remove('finance_entries', f.id);
         await db.remove('companies', companyId);
         await db.audit('owner', 'remover_empresa', companyId, {});
         return sendJson(res, 200, { ok: true });
