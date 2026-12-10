@@ -290,7 +290,7 @@ async function get(table, id) {
 async function insert(table, row) {
   const record = { ...row };
   const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access'
-    ? 'company_id' : 'id';
+    ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
   if (!record[pk]) record[pk] = newId();
   if ('created_at' in COLUMNS[table] && !record.created_at) record.created_at = nowIso();
   if (table === 'leads' && !record.updated_at) record.updated_at = nowIso();
