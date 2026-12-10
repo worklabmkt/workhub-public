@@ -305,7 +305,7 @@
       statCard('Vendas ganhas nos CRMs', money(wonValue), openValue != null ? money(openValue) + ' em negociação' : null) +
       '</div>' +
       '<div class="card mt"><div class="view-head"><div><h3>Empresas cadastradas</h3></div>' +
-      '<div class="actions"><a class="btn btn-outline btn-sm" href="#/owner/empresas">Gerir empresas ›</a></div></div>' +
+      '<div class="actions"><button class="btn btn-gold btn-sm" id="btn-seed-demo" type="button">Criar empresas demo</button><a class="btn btn-outline btn-sm" href="#/owner/empresas">Gerir empresas ›</a></div></div>' +
       (companyList.length ? '<div class="grid grid-2">' + companyList.map(function (c) { return companyCard(c, false); }).join('') + '</div>'
         : emptyState('Ainda não há empresas cadastradas', 'Cadastre a primeira empresa cliente em Empresas.')) + '</div>';
     if (pending.length) {
@@ -320,6 +320,17 @@
       }).join('') : emptyState('Ainda não há eventos registrados', 'As ações no sistema vão aparecer aqui quando forem registradas.')) + '</div>';
     html += '<div class="sep-box mt"><h3>Como funciona a separação</h3><p>Este painel é só seu — você entra com o seu PIN e vê empresas, contratos e o financeiro da Worklab. Cada cliente entra sozinho no CRM dele com o e-mail do cadastro e o código de acesso que você define em Empresas → “Acesso do cliente”, e só vê os leads e o funil dele. Você também entra no CRM de qualquer cliente pelo botão “Abrir CRM”.</p></div>';
     viewEl.innerHTML = html;
+    var seedBtn = $('#btn-seed-demo');
+    if (seedBtn) seedBtn.addEventListener('click', async function () {
+      if (!confirm('Criar as 3 empresas demo (Horizonte Imóveis, Patas & Pelos Pet Shop e Rota Livre Viagens)? As que já existirem não são duplicadas e nada do que já existe é apagado.')) return;
+      seedBtn.disabled = true;
+      try {
+        var r = await post('/api/owner/seed-demo', {});
+        var msg = r.created && r.created.length ? 'Empresas demo criadas: ' + r.created.join(', ') + '.' : 'As 3 empresas demo já existiam — nada foi duplicado.';
+        if (r.existing && r.existing.length && r.created && r.created.length) msg += ' Já existiam: ' + r.existing.join(', ') + '.';
+        toast(msg); route();
+      } catch (e) { showError(e.message); seedBtn.disabled = false; }
+    });
     $all('[data-open-crm]', viewEl).forEach(function (b) {
       b.addEventListener('click', function () { openCompanyCrm(b.dataset.openCrm); });
     });
@@ -878,12 +889,22 @@
     var done = list.filter(function (f) { return f.done || f.completed; });
     var leads = await get('/api/crm/leads').catch(function () { return []; });
     var leadListArr = Array.isArray(leads) ? leads : (leads.leads || []);
+    // Viagens agendadas (Rota Livre): leads com data da viagem, ordenadas por data.
+    var trips = leadListArr.filter(function (l) { return l.custom_fields && l.custom_fields.travel_date; })
+      .sort(function (a, b) { return String(a.custom_fields.travel_date).localeCompare(String(b.custom_fields.travel_date)); });
+    var tripsHtml = trips.length ? '<div class="card mt"><h3>Viagens agendadas (' + trips.length + ')</h3>' +
+      trips.map(function (l) {
+        return '<div class="list-item"><span><strong>' + esc(l.custom_fields.destination || 'Destino a definir') + '</strong> · ' + esc(l.name || 'Sem nome') +
+          '<br><span class="small muted">' + fmtDate(l.custom_fields.travel_date) + (l.custom_fields.travelers ? ' · ' + esc(l.custom_fields.travelers) + ' viajante(s)' : '') + '</span></span>' +
+          '<span>' + stageBadge(l.stage) + '</span></div>';
+      }).join('') + '</div>' : '';
     viewEl.innerHTML = viewHead('Agenda', 'Follow-ups: em atraso, hoje, amanhã e concluídos.') +
       '<div class="card"><h3>Novo follow-up</h3><form id="form-followup" class="form-row-3">' +
       '<label>Lead<select name="lead_id"><option value="">— Sem lead associado —</option>' + leadListArr.map(function (l) { return '<option value="' + esc(l.id) + '">' + esc(l.name || 'Sem nome') + '</option>'; }).join('') + '</select></label>' +
       '<label>Data<input type="date" name="due_date" required></label>' +
       '<label>Título / nota<input name="title" required placeholder="Ex.: Ligar para confirmar visita"></label>' +
       '<div><button class="btn btn-gold" type="submit">Criar follow-up</button></div></form></div>' +
+      tripsHtml +
       '<div class="grid grid-2 mt">' +
       '<div class="card"><h3>Em atraso (' + overdue.length + ')</h3>' + followupList(overdue, 'Nada em atraso.') + '</div>' +
       '<div class="card"><h3>Hoje (' + todayL.length + ')</h3>' + followupList(todayL, 'Nada para hoje.') + '</div>' +
