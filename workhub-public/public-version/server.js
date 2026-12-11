@@ -49,12 +49,37 @@ const META_SCOPES = [
 ];
 const META_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const META_INSIGHTS_MIN_INTERVAL_MS = 60 * 1000; // 60 s entre chamadas ao Meta
-const oauthStates = new Map(); // state -> { companyId, createdAt }
+const oauthStates = new Map(); // state -> { companyId, kind?, createdAt }
 const insightsCache = new Map(); // companyId -> { at, data }
 setInterval(() => {
   const now = Date.now();
   for (const [k, v] of oauthStates) if (now - v.createdAt > META_OAUTH_STATE_TTL_MS) oauthStates.delete(k);
 }, 5 * 60 * 1000).unref();
+
+
+// ---------------------------------------------------------------------------
+// WhatsApp Business — ligação oficial (Cloud API) + caixa de entrada no CRM.
+// O cliente liga o WhatsApp dele como liga o Facebook: clica em "Conectar
+// com o WhatsApp", faz login no Facebook, escolhe a conta do WhatsApp
+// Business (WABA) e o número; depois pede o código de verificação, que
+// chega NUMA MENSAGEM DE WHATSAPP para o número (OTP via WhatsApp,
+// code_method=WHATSAPP — nunca por SMS), e introduz o código no CRM.
+// Depois de ligado, as mensagens novas chegam pelo webhook e a pessoa
+// responde direto no CRM.
+// Limites do Meta (honestos, e visíveis na interface):
+//  - Janela de 24 h: a resposta livre só é possível nas 24 h a seguir à
+//    última mensagem do cliente; fora da janela, só com mensagem de modelo
+//    aprovada (template). No WhatsApp normal, no telemóvel, não há esta
+//    regra — por isso o botão "Abrir no WhatsApp" (wa.me) fica sempre.
+//  - Conversas antigas NÃO vêm: o Meta só entrega as mensagens novas,
+//    depois da ligação. O histórico anterior fica só no telemóvel.
+//  - Sem IA de atendimento nesta versão (decisão do João, 10 dez 2026).
+// Permissões pedidas (App Review necessário para uso real):
+//   whatsapp_business_management, whatsapp_business_messaging.
+// ---------------------------------------------------------------------------
+const WA_SCOPES = ['whatsapp_business_management', 'whatsapp_business_messaging'];
+const WA_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 h
+const WA_TEMPLATE_LANGUAGE = 'pt_BR';
 
 
 // ---------------------------------------------------------------------------
@@ -316,6 +341,23 @@ async function graphPost(path, token, params) {
   }
   return data;
 }
+// POST JSON à Graph API (o envio do WhatsApp e o pedido do código precisam
+// de corpo JSON, ao contrário do graphPost, que usa form-urlencoded).
+async function waPostJson(path, token, body) {
+  const res = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const e = (data && data.error) || {};
+    const err = new Error(e.message || ('Erro do Meta (HTTP ' + res.status + ')'));
+    err.metaCode = e.code; err.metaSubcode = e.error_subcode;
+    throw err;
+  }
+  return data;
+}
 async function getMetaToken(companyId) {
   const row = await db.findOne('meta_oauth_tokens', { company_id: companyId }).catch(() => null);
   if (!row || !row.access_token_encrypted) return null;
@@ -387,6 +429,84 @@ async function getPageToken(companyId, pageId, userToken) {
     }
   } catch (e) { console.error('[meta] listar Páginas para token falhou:', e.message); }
   return null;
+}
+
+// --- WhatsApp Business: definições, token, janela de 24 h e conversas -----
+function whatsappRedirectUri() {
+  // Tem de ser EXATAMENTE o URI registado no Meta for Developers
+  // (Facebook Login > Valid OAuth Redirect URIs), como o do Meta Ads.
+  if (process.env.WHATSAPP_REDIRECT_URI) return process.env.WHATSAPP_REDIRECT_URI;
+  const base = (process.env.BASE_URL || '').replace(/\/$/, '');
+  if (base) return base + '/api/crm/whatsapp/oauth/callback';
+  return '/api/crm/whatsapp/oauth/callback'; // só para testes locais sem BASE_URL
+}
+function whatsappVerifyToken() {
+  // Token de verificação do webhook do WhatsApp; se não existir, usa o do
+  // webhook do Meta (META_WEBHOOK_VERIFY_TOKEN) — o mesmo valor serve para
+  // os dois webhooks no painel do Meta.
+  return process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || process.env.META_WEBHOOK_VERIFY_TOKEN || null;
+}
+// Devolve as definições do WhatsApp SEM o token (nunca vai para o frontend).
+function publicWhatsAppSettings(s) {
+  if (!s) return null;
+  const { system_user_token_encrypted, ...rest } = s;
+  return { ...rest, token_saved: Boolean(system_user_token_encrypted) };
+}
+async function getWhatsAppSettings(companyId) {
+  return db.findOne('whatsapp_settings', { company_id: companyId }).catch(() => null);
+}
+async function getWhatsAppToken(companyId) {
+  const s = await getWhatsAppSettings(companyId);
+  if (!s || !s.system_user_token_encrypted) return null;
+  try { return decryptMetaToken(s.system_user_token_encrypted); } catch { return null; }
+}
+// Janela de 24 h do Meta: aberta enquanto não passaram 24 h desde a última
+// mensagem do cliente nesta conversa.
+function waWindowOpen(conv) {
+  if (!conv || !conv.last_customer_message_at) return false;
+  return Date.now() - new Date(conv.last_customer_message_at).getTime() < WA_WINDOW_MS;
+}
+function waWindowUntil(conv) {
+  if (!conv || !conv.last_customer_message_at) return null;
+  return new Date(new Date(conv.last_customer_message_at).getTime() + WA_WINDOW_MS).toISOString();
+}
+// Texto de uma mensagem recebida pelo webhook (só texto chega completo;
+// imagem/áudio/vídeo/documento chegam como registo com a legenda).
+function waInboundText(msg) {
+  if (!msg) return '';
+  if (msg.type === 'text' && msg.text) return msg.text.body || '';
+  if (msg.type === 'image') return '[Imagem]' + (msg.image && msg.image.caption ? ' — ' + msg.image.caption : '');
+  if (msg.type === 'audio') return '[Áudio]';
+  if (msg.type === 'video') return '[Vídeo]' + (msg.video && msg.video.caption ? ' — ' + msg.video.caption : '');
+  if (msg.type === 'document') return '[Documento]' + (msg.document && msg.document.caption ? ' — ' + msg.document.caption : '');
+  if (msg.type === 'sticker') return '[Sticker]';
+  if (msg.type === 'location') return '[Localização]';
+  if (msg.type === 'contacts') return '[Contacto]';
+  if (msg.type === 'reaction') return '[Reação]';
+  return '[' + (msg.type || 'mensagem') + ']';
+}
+// Encontra a conversa pelo telefone (normalizado) ou cria-a, ligando-a ao
+// lead com o mesmo telefone quando existir.
+async function findOrCreateWaConversation(companyId, phoneRaw, contactName) {
+  const phone = cleanPhone(phoneRaw);
+  const phoneNorm = normalizePhone(phoneRaw);
+  const convs = await db.list('whatsapp_conversations', { company_id: companyId });
+  const conv = phoneNorm ? convs.find((c) => normalizePhone(c.phone) === phoneNorm) : null;
+  if (conv) {
+    if (contactName && !conv.contact_name) await db.update('whatsapp_conversations', conv.id, { contact_name: contactName }).catch(() => {});
+    return conv;
+  }
+  let leadId = null;
+  if (phoneNorm) {
+    const leads = await db.list('leads', { company_id: companyId });
+    const lead = leads.find((l) => normalizePhone(l.phone) === phoneNorm);
+    if (lead) leadId = lead.id;
+  }
+  return db.insert('whatsapp_conversations', {
+    company_id: companyId, lead_id: leadId,
+    contact_name: contactName || '', phone, wa_id: phoneRaw || phone,
+    last_customer_message_at: null, unread_count: 0,
+  });
 }
 // Resposta de erro do Meta com a causa real, em vez de dizer "expirou"
 // para tudo. Só o código 190 com subcódigo de token expirado/inválido
@@ -964,7 +1084,7 @@ async function handleRequest(req, res) {
     };
     if (errParam) { console.error('[meta] OAuth negado:', errParam, url.searchParams.get('error_description') || ''); return back('?meta=denied'); }
     const st = state ? oauthStates.get(state) : null;
-    if (!st || !code) return back('?meta=error');
+    if (!st || !code || (st.kind && st.kind !== 'meta')) return back('?meta=error');
     oauthStates.delete(state);
     if (Date.now() - st.createdAt > META_OAUTH_STATE_TTL_MS) return back('?meta=expired');
     if (!metaAppConfigured()) return back('?meta=not_configured');
@@ -1008,6 +1128,57 @@ async function handleRequest(req, res) {
     } catch (e) {
       console.error('[meta] callback OAuth falhou:', e.message);
       return back('?meta=error');
+    }
+  }
+
+  // --- Callback OAuth do WhatsApp (público; a segurança é o `state`) -------
+  // O Facebook redireciona para aqui depois do login/aprovações. Troca o
+  // `code` por token (de longa duração, ~60 dias), guarda-o encriptado e
+  // volta para a aba WhatsApp — onde o cliente escolhe a conta (WABA) e o
+  // número e pede o código de verificação no WhatsApp.
+  if (method === 'GET' && pathname === '/api/crm/whatsapp/oauth/callback') {
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const errParam = url.searchParams.get('error');
+    const redirectBase = (process.env.BASE_URL || '').replace(/\/$/, '');
+    const appUrl = redirectBase || '';
+    const back = (q) => {
+      res.writeHead(302, { Location: appUrl + '/#/crm/whatsapp' + q });
+      return res.end();
+    };
+    if (errParam) { console.error('[whatsapp] OAuth negado:', errParam, url.searchParams.get('error_description') || ''); return back('?wa=denied'); }
+    const st = state ? oauthStates.get(state) : null;
+    if (!st || !code || st.kind !== 'whatsapp') return back('?wa=error');
+    oauthStates.delete(state);
+    if (Date.now() - st.createdAt > META_OAUTH_STATE_TTL_MS) return back('?wa=expired');
+    if (!metaAppConfigured()) return back('?wa=not_configured');
+    try {
+      const redirectUri = whatsappRedirectUri();
+      const qs = new URLSearchParams({
+        client_id: process.env.META_APP_ID, redirect_uri: redirectUri,
+        client_secret: process.env.META_APP_SECRET, code,
+      });
+      const resTok = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + '/oauth/access_token?' + qs.toString());
+      const tokData = await resTok.json().catch(() => ({}));
+      if (!resTok.ok || !tokData.access_token) throw new Error((tokData.error && tokData.error.message) || 'Troca do código falhou.');
+      // Token de longa duração (~60 dias).
+      const qs2 = new URLSearchParams({
+        grant_type: 'fb_exchange_token', client_id: process.env.META_APP_ID,
+        client_secret: process.env.META_APP_SECRET, fb_exchange_token: tokData.access_token,
+      });
+      const resLong = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + '/oauth/access_token?' + qs2.toString());
+      const longData = await resLong.json().catch(() => ({}));
+      const accessToken = (resLong.ok && longData.access_token) ? longData.access_token : tokData.access_token;
+      await db.upsert('whatsapp_settings', 'company_id', {
+        company_id: st.companyId,
+        system_user_token_encrypted: encryptMetaToken(accessToken),
+        status: 'token_saved',
+      });
+      await db.audit('client:' + st.companyId, 'ligar_whatsapp_oauth', st.companyId, {});
+      return back('?wa=connected');
+    } catch (e) {
+      console.error('[whatsapp] callback OAuth falhou:', e.message);
+      return back('?wa=error');
     }
   }
 
@@ -1083,6 +1254,85 @@ async function handleRequest(req, res) {
           }
         }
       } catch (e) { console.error('[meta] webhook leadgen falhou:', e.message); }
+      return;
+    }
+    return sendError(res, 404, 'Rota não encontrada.');
+  }
+
+  // --- Webhook do WhatsApp (Cloud API) — mensagens em tempo real -----------
+  // Verificação: GET com hub.mode=subscribe + hub.verify_token (o mesmo
+  // token que está no Railway: WHATSAPP_WEBHOOK_VERIFY_TOKEN, ou o
+  // META_WEBHOOK_VERIFY_TOKEN se aquele não existir).
+  // No painel do Meta (Webhooks > Whatsapp Business Account): URL de
+  // callback https://<base>/webhooks/whatsapp e subscrever "messages".
+  // Eventos: POST com entry[].changes[] (field=messages):
+  //   value.messages[] — mensagem nova do cliente. Só chegam as mensagens
+  //   novas, depois da ligação; as conversas antigas NÃO vêm.
+  //   value.statuses[] — entregue/lida das mensagens enviadas pelo CRM.
+  if (pathname === '/webhooks/whatsapp') {
+    if (method === 'GET') {
+      const mode = url.searchParams.get('hub.mode');
+      const token = url.searchParams.get('hub.verify_token');
+      const challenge = url.searchParams.get('hub.challenge');
+      const verifyToken = whatsappVerifyToken();
+      if (!verifyToken) { res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('WHATSAPP_WEBHOOK_VERIFY_TOKEN não configurado.'); }
+      if (mode === 'subscribe' && token === verifyToken && challenge) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end(challenge);
+      }
+      res.writeHead(403, { 'Content-Type': 'text/plain' }); return res.end('Verificação falhou.');
+    }
+    if (method === 'POST') {
+      let body;
+      try { body = await readBody(req); } catch { body = {}; }
+      // Responde 200 rápido (o Meta volta a tentar se falhar).
+      res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true }));
+      try {
+        if (body.object && body.object !== 'whatsapp_business_account') return;
+        for (const entry of (body.entry || [])) {
+          for (const change of (entry.changes || [])) {
+            if (change.field !== 'messages' || !change.value) continue;
+            const value = change.value;
+            if (value.messaging_product && value.messaging_product !== 'whatsapp') continue;
+            const phoneNumberId = (value.metadata && value.metadata.phone_number_id) || null;
+            // A empresa é a dona deste número de telefone.
+            let companyId = null;
+            if (phoneNumberId) {
+              const allSettings = await db.list('whatsapp_settings').catch(() => []);
+              const found = allSettings.find((s) => String(s.phone_number_id) === String(phoneNumberId));
+              if (found) companyId = found.company_id;
+            }
+            if (!companyId) { console.error('[whatsapp] webhook: número sem empresa ligada', phoneNumberId); continue; }
+            const company = await db.get('companies', companyId).catch(() => null);
+            if (!company || company.status === 'suspended' || company.status === 'closed') continue;
+            const contacts = {};
+            for (const c of (value.contacts || [])) contacts[c.wa_id] = (c.profile && c.profile.name) || '';
+            // Estados das mensagens enviadas pelo CRM (entregue/lida).
+            for (const st of (value.statuses || [])) {
+              if (!st.id) continue;
+              const msgs = await db.list('whatsapp_messages', { wa_message_id: st.id }).catch(() => []);
+              for (const m of msgs) await db.update('whatsapp_messages', m.id, { status: st.status || m.status }).catch(() => {});
+            }
+            // Mensagens novas do cliente.
+            for (const msg of (value.messages || [])) {
+              if (!msg.from || msg.from === 'status') continue;
+              const text = waInboundText(msg);
+              if (!text) continue;
+              const conv = await findOrCreateWaConversation(companyId, msg.from, contacts[msg.from] || '');
+              const at = msg.timestamp ? new Date(Number(msg.timestamp) * 1000).toISOString() : new Date().toISOString();
+              await db.insert('whatsapp_messages', {
+                conversation_id: conv.id, direction: 'in', body: text,
+                wa_message_id: msg.id || null, status: 'received', kind: msg.type || 'text',
+                template_name: null, created_at: at,
+              });
+              await db.update('whatsapp_conversations', conv.id, {
+                last_customer_message_at: at,
+                unread_count: Number(conv.unread_count || 0) + 1,
+                updated_at: new Date().toISOString(),
+              }).catch(() => {});
+            }
+          }
+        }
+      } catch (e) { console.error('[whatsapp] webhook falhou:', e.message); }
       return;
     }
     return sendError(res, 404, 'Rota não encontrada.');
@@ -1934,10 +2184,196 @@ async function handleRequest(req, res) {
       });
     }
 
-    // WhatsApp — inbox/histórico/respostas rápidas/config. Sem envio oficial:
-    // mensagens "out" são apenas registo/histórico; o contato real é pelo link wa.me.
+    // WhatsApp Business — ligação oficial (Cloud API), caixa de entrada e
+    // envio direto do CRM. Ver README.md, "Ligar o WhatsApp".
+    // GET /api/crm/whatsapp/settings — definições SEM o token.
+    if (pathname === '/api/crm/whatsapp/settings') {
+      if (method === 'GET') {
+        const settings = await getWhatsAppSettings(companyId);
+        return sendJson(res, 200, { ok: true, settings: publicWhatsAppSettings(settings), configured: metaAppConfigured() });
+      }
+      if (method === 'PUT') {
+        // Campos manuais (alternativa se o login pelo Facebook falhar):
+        // WABA, número e, opcionalmente, o token de utilizador do sistema.
+        // O token é guardado encriptado e nunca é devolvido.
+        const patch = { company_id: companyId };
+        if (body.phone_number !== undefined) patch.phone_number = body.phone_number || null;
+        if (body.waba_id !== undefined) patch.waba_id = body.waba_id || null;
+        if (body.phone_number_id !== undefined) patch.phone_number_id = body.phone_number_id || null;
+        if (body.display_name !== undefined) patch.display_name = body.display_name || null;
+        if (body.system_user_token) patch.system_user_token_encrypted = encryptMetaToken(String(body.system_user_token));
+        if (body.status !== undefined && ['link_only', 'pending_verification', 'code_sent', 'connected', 'disconnected', 'token_saved'].includes(String(body.status))) patch.status = body.status;
+        const settings = await db.upsert('whatsapp_settings', 'company_id', patch);
+        return sendJson(res, 200, { ok: true, settings: publicWhatsAppSettings(settings) });
+      }
+    }
+    // POST /api/crm/whatsapp/oauth/start — URL do login do Facebook com os
+    // âmbitos do WhatsApp (mesmo modelo do Meta Ads).
+    if (method === 'POST' && pathname === '/api/crm/whatsapp/oauth/start') {
+      if (!metaAppConfigured()) return sendError(res, 503, 'A app do Meta ainda não está configurada pela Worklab (META_APP_ID / META_APP_SECRET). Fala com a Worklab.');
+      const state = crypto.randomBytes(24).toString('hex');
+      oauthStates.set(state, { companyId, kind: 'whatsapp', createdAt: Date.now() });
+      const qs = new URLSearchParams({
+        client_id: process.env.META_APP_ID,
+        redirect_uri: whatsappRedirectUri(),
+        scope: WA_SCOPES.join(','),
+        response_type: 'code', state,
+      });
+      return sendJson(res, 200, { ok: true, url: 'https://www.facebook.com/' + META_GRAPH_VERSION + '/dialog/oauth?' + qs.toString() });
+    }
+    // GET /api/crm/whatsapp/wabas — contas do WhatsApp Business (WABA) e
+    // números do utilizador ligado (via /me/businesses).
+    if (method === 'GET' && pathname === '/api/crm/whatsapp/wabas') {
+      const token = await getWhatsAppToken(companyId);
+      if (!token) return sendError(res, 401, 'WhatsApp não ligado. Clica em "Conectar com o WhatsApp".');
+      try {
+        const businesses = await graphGet('/me/businesses', token, { fields: 'id,name', limit: 50 });
+        const wabas = [];
+        for (const b of (businesses.data || [])) {
+          const owned = await graphGet('/' + b.id + '/owned_whatsapp_business_accounts', token, { fields: 'id,name', limit: 50 }).catch(() => ({ data: [] }));
+          for (const w of (owned.data || [])) {
+            const numbers = await graphGet('/' + w.id + '/phone_numbers', token, { fields: 'id,display_phone_number,verified_name,code_verification_status', limit: 50 }).catch(() => ({ data: [] }));
+            wabas.push({
+              id: w.id, name: w.name || '', business_id: b.id, business_name: b.name || '',
+              phone_numbers: (numbers.data || []).map((n) => ({
+                id: n.id, display_phone_number: n.display_phone_number || '',
+                verified_name: n.verified_name || '', code_verification_status: n.code_verification_status || null,
+              })),
+            });
+          }
+        }
+        return sendJson(res, 200, { ok: true, wabas });
+      } catch (e) { return metaErrorResponse(res, e, 'Não foi possível ler as contas do WhatsApp Business'); }
+    }
+    // POST /api/crm/whatsapp/select — escolhe a WABA e o número. Subscreve
+    // a conta ao webhook (melhor esforço, com o erro visível se falhar).
+    if (method === 'POST' && pathname === '/api/crm/whatsapp/select') {
+      const token = await getWhatsAppToken(companyId);
+      if (!token) return sendError(res, 401, 'WhatsApp não ligado. Clica em "Conectar com o WhatsApp".');
+      if (!body.waba_id || !body.phone_number_id) return sendError(res, 400, 'Escolhe a conta do WhatsApp Business e o número.');
+      let verified = false;
+      try {
+        const num = await graphGet('/' + body.phone_number_id, token, { fields: 'id,display_phone_number,verified_name,code_verification_status' });
+        verified = String(num.code_verification_status || '').toUpperCase() === 'VERIFIED';
+      } catch (e) { /* número por verificar: segue para o código */ }
+      let webhookError = null;
+      try {
+        await withTimeout(graphPost('/' + body.waba_id + '/subscribed_apps', token, {}), 15000, 'Tempo esgotado a subscrever a conta ao webhook.');
+      } catch (e) { webhookError = metaErrorText(e, 'Não foi possível subscrever a conta do WhatsApp ao webhook'); }
+      const settings = await db.upsert('whatsapp_settings', 'company_id', {
+        company_id: companyId, waba_id: String(body.waba_id), phone_number_id: String(body.phone_number_id),
+        phone_number: body.phone_number || body.display_phone_number || null,
+        display_name: body.display_name || body.verified_name || null,
+        status: verified ? 'connected' : 'pending_verification',
+        verified_at: verified ? new Date().toISOString() : null,
+      });
+      await db.audit('client:' + companyId, 'escolher_whatsapp', companyId, { waba_id: body.waba_id, phone_number_id: body.phone_number_id });
+      return sendJson(res, 200, { ok: true, settings: publicWhatsAppSettings(settings), verified, webhook_error: webhookError });
+    }
+    // POST /api/crm/whatsapp/request-code — pede o código de verificação.
+    // O código chega NUMA MENSAGEM DE WHATSAPP para o número
+    // (code_method=WHATSAPP), nunca por SMS.
+    if (method === 'POST' && pathname === '/api/crm/whatsapp/request-code') {
+      const settings = await getWhatsAppSettings(companyId);
+      if (!settings || !settings.phone_number_id) return sendError(res, 400, 'Escolhe primeiro a conta do WhatsApp Business e o número.');
+      const token = await getWhatsAppToken(companyId);
+      if (!token) return sendError(res, 401, 'WhatsApp não ligado. Clica em "Conectar com o WhatsApp".');
+      try {
+        await withTimeout(waPostJson('/' + settings.phone_number_id + '/request_code', token, { messaging_product: 'whatsapp', code_method: 'WHATSAPP', language: 'pt_BR' }), 20000, 'Tempo esgotado a pedir o código ao Meta.');
+        await db.upsert('whatsapp_settings', 'company_id', { company_id: companyId, status: 'code_sent', code_sent_at: new Date().toISOString() });
+        return sendJson(res, 200, { ok: true, message: 'O código foi enviado numa mensagem de WhatsApp para ' + (settings.phone_number || 'o número ligado') + '. Não chega por SMS — abre o WhatsApp nesse número e copia o código de 6 dígitos.' });
+      } catch (e) { return metaErrorResponse(res, e, 'Não foi possível pedir o código de verificação'); }
+    }
+    // POST /api/crm/whatsapp/verify-code — verifica o código e liga o número.
+    if (method === 'POST' && pathname === '/api/crm/whatsapp/verify-code') {
+      const code = String(body.code || '').replace(/\D/g, '');
+      if (code.length !== 6) return sendError(res, 400, 'O código tem 6 dígitos. Confere a mensagem que chegou no WhatsApp.');
+      const settings = await getWhatsAppSettings(companyId);
+      if (!settings || !settings.phone_number_id) return sendError(res, 400, 'Escolhe primeiro a conta do WhatsApp Business e o número.');
+      const token = await getWhatsAppToken(companyId);
+      if (!token) return sendError(res, 401, 'WhatsApp não ligado. Clica em "Conectar com o WhatsApp".');
+      try {
+        await withTimeout(waPostJson('/' + settings.phone_number_id + '/verify_code', token, { messaging_product: 'whatsapp', code }), 20000, 'Tempo esgotado a verificar o código.');
+        const updated = await db.upsert('whatsapp_settings', 'company_id', { company_id: companyId, status: 'connected', verified_at: new Date().toISOString() });
+        await db.audit('client:' + companyId, 'verificar_whatsapp', companyId, {});
+        return sendJson(res, 200, { ok: true, settings: publicWhatsAppSettings(updated), message: 'Número verificado. O WhatsApp está ligado — as mensagens novas vão aparecer aqui.' });
+      } catch (e) {
+        return sendError(res, 502, metaErrorText(e, 'Não foi possível verificar o código') + ' Confere o código que chegou no WhatsApp (não por SMS) e, se já expirou, pede outro código.');
+      }
+    }
+    // POST /api/crm/whatsapp/disconnect — apaga o token e desliga.
+    if (method === 'POST' && pathname === '/api/crm/whatsapp/disconnect') {
+      await db.upsert('whatsapp_settings', 'company_id', { company_id: companyId, system_user_token_encrypted: null, status: 'disconnected' });
+      await db.audit('client:' + companyId, 'desligar_whatsapp', companyId, {});
+      return sendJson(res, 200, { ok: true });
+    }
+    // GET /api/crm/whatsapp/templates — modelos aprovados da conta (para
+    // responder fora da janela de 24 h). Sem conta, só o hello_world.
+    if (method === 'GET' && pathname === '/api/crm/whatsapp/templates') {
+      const settings = await getWhatsAppSettings(companyId);
+      if (!settings || !settings.waba_id) return sendJson(res, 200, { ok: true, templates: [{ name: 'hello_world', language: 'pt_BR', status: 'APPROVED', category: 'UTILITY' }] });
+      const token = await getWhatsAppToken(companyId);
+      if (!token) return sendError(res, 401, 'WhatsApp não ligado. Clica em "Conectar com o WhatsApp".');
+      try {
+        const data = await graphGet('/' + settings.waba_id + '/message_templates', token, { fields: 'name,language,status,category', limit: 100 });
+        const templates = (data.data || []).filter((t) => String(t.status || '').toUpperCase() === 'APPROVED').map((t) => ({ name: t.name, language: t.language || 'pt_BR', status: t.status, category: t.category || null }));
+        return sendJson(res, 200, { ok: true, templates });
+      } catch (e) { return metaErrorResponse(res, e, 'Não foi possível ler os modelos de mensagem'); }
+    }
+    // GET /api/crm/whatsapp/diagnose — "Testar ligação", passo a passo:
+    // app configurada, token, conta/número, número verificado e conta
+    // subscrita ao webhook.
+    if (method === 'GET' && pathname === '/api/crm/whatsapp/diagnose') {
+      const steps = [];
+      const settings = await getWhatsAppSettings(companyId);
+      if (!metaAppConfigured()) {
+        steps.push({ key: 'app', label: 'App do Meta configurada', ok: false, detail: 'A app do Meta ainda não está configurada pela Worklab (META_APP_ID / META_APP_SECRET).' });
+        return sendJson(res, 200, { ok: true, steps });
+      }
+      steps.push({ key: 'app', label: 'App do Meta configurada', ok: true, detail: 'META_APP_ID e META_APP_SECRET configurados no servidor.' });
+      const token = await getWhatsAppToken(companyId);
+      if (!token) {
+        steps.push({ key: 'token', label: 'Ligação com o Facebook', ok: false, detail: 'WhatsApp não ligado. Clica em "Conectar com o WhatsApp".' });
+        return sendJson(res, 200, { ok: true, steps });
+      }
+      steps.push({ key: 'token', label: 'Ligação com o Facebook', ok: true, detail: 'Token do WhatsApp guardado (encriptado).' });
+      if (!settings || !settings.waba_id || !settings.phone_number_id) {
+        steps.push({ key: 'number', label: 'Conta e número escolhidos', ok: false, detail: 'Falta escolher a conta do WhatsApp Business e o número.' });
+        return sendJson(res, 200, { ok: true, steps });
+      }
+      steps.push({ key: 'number', label: 'Conta e número escolhidos', ok: true, detail: (settings.display_name || settings.phone_number || settings.phone_number_id) + ' · WABA ' + settings.waba_id });
+      try {
+        const num = await graphGet('/' + settings.phone_number_id, token, { fields: 'code_verification_status,display_phone_number' });
+        const verified = String(num.code_verification_status || '').toUpperCase() === 'VERIFIED';
+        steps.push({ key: 'verified', label: 'Número verificado', ok: verified, detail: verified ? 'Número verificado no WhatsApp.' : 'Número ainda por verificar. Pede o código no WhatsApp e verifica-o aqui — o código chega numa mensagem de WhatsApp, não por SMS.' });
+      } catch (e) { steps.push({ key: 'verified', label: 'Número verificado', ok: false, detail: metaErrorText(e, 'Não foi possível verificar o número') }); }
+      try {
+        const subs = await graphGet('/' + settings.waba_id + '/subscribed_apps', token, {});
+        const mine = (subs.data || []).find((a) => String(a.id) === String(process.env.META_APP_ID));
+        steps.push({ key: 'subscribed', label: 'Conta subscrita ao webhook', ok: Boolean(mine), detail: mine ? 'A conta está subscrita à app WORKHUB — as mensagens novas chegam ao CRM.' : 'A conta NÃO está subscrita à app WORKHUB. Volta a clicar em "Guardar número" para subscrever.' });
+      } catch (e) { steps.push({ key: 'subscribed', label: 'Conta subscrita ao webhook', ok: false, detail: 'Não foi possível verificar: ' + metaErrorText(e, 'Erro do Meta') }); }
+      return sendJson(res, 200, { ok: true, steps, status: settings.status || null });
+    }
+    // GET /api/crm/whatsapp/conversations — com última mensagem, janela de
+    // 24 h e não lidas. POST — criar conversa manual.
     if (pathname === '/api/crm/whatsapp/conversations') {
-      if (method === 'GET') return sendJson(res, 200, { ok: true, conversations: await db.list('whatsapp_conversations', { company_id: companyId }) });
+      if (method === 'GET') {
+        const convs = await db.list('whatsapp_conversations', { company_id: companyId });
+        const out = [];
+        for (const c of convs) {
+          const msgs = await db.list('whatsapp_messages', { conversation_id: c.id }).catch(() => []);
+          const last = msgs[0] || null; // list ordena created_at desc
+          out.push({
+            ...c,
+            last_message: last ? last.body : null,
+            last_message_at: last ? last.created_at : (c.updated_at || c.created_at),
+            last_message_direction: last ? last.direction : null,
+            window_open: waWindowOpen(c),
+            window_until: waWindowUntil(c),
+          });
+        }
+        return sendJson(res, 200, { ok: true, conversations: out });
+      }
       if (method === 'POST') {
         if (!body.phone && !body.contact_name) return sendError(res, 400, 'Informe phone ou contact_name.');
         if (body.lead_id) {
@@ -1948,19 +2384,49 @@ async function handleRequest(req, res) {
         return sendJson(res, 201, { ok: true, conversation: conv });
       }
     }
+    // GET/POST /api/crm/whatsapp/conversations/:id/messages — histórico e
+    // envio oficial pelo CRM (texto livre dentro da janela de 24 h; fora
+    // dela, só modelo aprovado — ou o botão wa.me, sem esta regra).
     if (parts.length >= 5 && parts[2] === 'whatsapp' && parts[3] === 'conversations' && parts[5] === 'messages') {
       const convId = parts[4];
       const conv = await db.get('whatsapp_conversations', convId);
       if (!conv || conv.company_id !== companyId) return sendError(res, 404, 'Conversa não encontrada.');
       if (method === 'GET') {
         const msgs = await db.list('whatsapp_messages', { conversation_id: convId });
-        return sendJson(res, 200, { ok: true, messages: msgs.reverse() });
+        if (Number(conv.unread_count || 0) > 0) await db.update('whatsapp_conversations', convId, { unread_count: 0 }).catch(() => {});
+        return sendJson(res, 200, { ok: true, messages: msgs.reverse(), window_open: waWindowOpen(conv), window_until: waWindowUntil(conv) });
       }
       if (method === 'POST') {
-        if (!body.body) return sendError(res, 400, 'body é obrigatório.');
-        if (body.direction && !['in', 'out', 'note'].includes(body.direction)) return sendError(res, 400, 'direction inválido.');
-        const msg = await db.insert('whatsapp_messages', { conversation_id: convId, direction: body.direction || 'out', body: body.body });
-        return sendJson(res, 201, { ok: true, message: msg });
+        if (!body.body && !body.template_name) return sendError(res, 400, 'Escreve a mensagem ou escolhe um modelo aprovado.');
+        const settings = await getWhatsAppSettings(companyId);
+        if (!settings || settings.status !== 'connected' || !settings.phone_number_id) {
+          return sendError(res, 503, 'O WhatsApp ainda não está ligado. Liga-o acima (o código chega no WhatsApp) ou usa o botão "Abrir no WhatsApp", que abre a conversa na aplicação.');
+        }
+        const token = await getWhatsAppToken(companyId);
+        if (!token) return sendError(res, 503, 'O WhatsApp ainda não está ligado. Liga-o acima ou usa o botão "Abrir no WhatsApp".');
+        const open = waWindowOpen(conv);
+        const templateName = body.template_name || null;
+        let payload; let kind;
+        if (templateName) {
+          kind = 'template';
+          payload = { messaging_product: 'whatsapp', to: conv.phone, type: 'template', template: { name: templateName, language: { code: WA_TEMPLATE_LANGUAGE } } };
+        } else if (open) {
+          kind = 'text';
+          payload = { messaging_product: 'whatsapp', to: conv.phone, type: 'text', text: { preview_url: false, body: body.body } };
+        } else {
+          return sendError(res, 403, 'A janela de 24 horas fechou (última mensagem do cliente há mais de 24 h). Já não dá para enviar texto livre pelo CRM: escolhe um modelo aprovado acima, ou abre a conversa no WhatsApp normal, no telemóvel, onde não há esta regra.');
+        }
+        try {
+          const sent = await withTimeout(waPostJson('/' + settings.phone_number_id + '/messages', token, payload), 20000, 'Tempo esgotado a enviar a mensagem.');
+          const waId = (sent.messages && sent.messages[0] && sent.messages[0].id) || null;
+          const msg = await db.insert('whatsapp_messages', {
+            conversation_id: convId, direction: 'out',
+            body: templateName ? ('[Modelo: ' + templateName + ']') : body.body,
+            wa_message_id: waId, status: 'sent', kind, template_name: templateName,
+          });
+          await db.update('whatsapp_conversations', convId, { updated_at: new Date().toISOString() }).catch(() => {});
+          return sendJson(res, 201, { ok: true, message: msg, wa_message_id: waId });
+        } catch (e) { return metaErrorResponse(res, e, 'Não foi possível enviar a mensagem'); }
       }
     }
     if (pathname === '/api/crm/whatsapp/quick-replies') {
@@ -1976,20 +2442,6 @@ async function handleRequest(req, res) {
       if (!qr || qr.company_id !== companyId) return sendError(res, 404, 'Resposta rápida não encontrada.');
       await db.remove('whatsapp_quick_replies', parts[4]);
       return sendJson(res, 200, { ok: true });
-    }
-    if (pathname === '/api/crm/whatsapp/settings') {
-      if (method === 'GET') {
-        const settings = await db.findOne('whatsapp_settings', { company_id: companyId });
-        return sendJson(res, 200, { ok: true, settings: settings || null });
-      }
-      if (method === 'PUT') {
-        const settings = await db.upsert('whatsapp_settings', 'company_id', {
-          company_id: companyId, phone_number: body.phone_number ?? null,
-          waba_id: body.waba_id ?? null, phone_number_id: body.phone_number_id ?? null,
-          status: body.status || 'link_only',
-        });
-        return sendJson(res, 200, { ok: true, settings });
-      }
     }
 
     // Projetos e tarefas
