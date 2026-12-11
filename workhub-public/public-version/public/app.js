@@ -26,6 +26,30 @@
     return 'em ' + diffDays + ' dia(s)';
   }
   var STAGE_LABEL = {}; STAGES.forEach(function (s) { STAGE_LABEL[s[0]] = s[1]; });
+  var STAGE_COLOR = { novo: '#4a7fb5', em_atendimento: '#7c6bb0', qualificado: '#b08a3c', proposta_enviada: '#c5a36b', em_negociacao: '#c77b3f', venda_realizada: '#2e7d4f', perdido: '#b3372e' };
+  function initials(name) {
+    var parts = String(name || '?').trim().split(/\s+/);
+    return (parts[0].charAt(0) + (parts.length > 1 ? parts[parts.length - 1].charAt(0) : '')).toUpperCase();
+  }
+  function moneyShort(v) {
+    if (v == null || isNaN(Number(v))) return '—';
+    var n = Number(v);
+    if (n === 0) return 'R$ 0';
+    if (n >= 1000000) return 'R$ ' + (n / 1000000).toLocaleString('pt-BR', { maximumFractionDigits: 2 }) + ' mi';
+    if (n >= 1000) return 'R$ ' + Math.round(n / 1000) + ' mil';
+    return money(n);
+  }
+  function bindRowMenus(root) {
+    $all('[data-menu-btn]', root).forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var menu = btn.parentElement.querySelector('.row-menu');
+        var wasHidden = !menu || menu.hidden;
+        $all('.row-menu', root).forEach(function (m) { m.hidden = true; });
+        if (menu) menu.hidden = !wasHidden;
+      });
+    });
+  }
   var TASK_STATUSES = [['todo', 'Por fazer'], ['doing', 'Em curso'], ['review', 'Em revisão'], ['done', 'Concluído']];
   var TASK_LABEL = {}; TASK_STATUSES.forEach(function (s) { TASK_LABEL[s[0]] = s[1]; });
   var TEMPLATES = [['trafego', 'Onboarding — Tráfego pago'], ['social', 'Onboarding — Social media'], ['landing', 'Onboarding — Landing page'], ['audiovisual', 'Onboarding — Audiovisual']];
@@ -177,22 +201,32 @@
   /* ---------- Navegação ---------- */
   var OWNER_NAV = [
     { section: 'Worklab' },
-    { hash: '#/owner', label: 'Painel', view: 'owner-dashboard' },
-    { hash: '#/owner/empresas', label: 'Empresas', view: 'owner-companies' },
-    { hash: '#/owner/financeiro', label: 'Financeiro', view: 'owner-finance' }
+    { hash: '#/owner', label: 'Painel', view: 'owner-dashboard', icon: '▦' },
+    { hash: '#/owner/empresas', label: 'Empresas', view: 'owner-companies', icon: '◎' },
+    { hash: '#/owner/financeiro', label: 'Financeiro', view: 'owner-finance', icon: '◐' },
+    { hash: '#/owner/contratos', label: 'Contratos', view: 'owner-finance', icon: '▭' }
   ];
+  // Menu do cliente: SÓ as opções do próprio CRM. Painel do dono, Empresas
+  // e Contratos/Financeiro do dono nunca aparecem aqui — são exclusivos do
+  // OWNER_NAV (login com PIN). "Projetos" não está no menu do cliente: são
+  // projetos internos da agência (o render continua no código, mas a rota
+  // #/crm/projetos redireciona para a Visão geral). A Empresa do cliente
+  // mostra só os dados dele — o isolamento é feito no servidor por sessão.
   var CLIENT_NAV = [
     { section: 'CRM' },
-    { hash: '#/crm', label: 'Dashboard', view: 'dashboard' },
-    { hash: '#/crm/funil', label: 'Funil', view: 'funnel' },
-    { hash: '#/crm/leads', label: 'Leads', view: 'leads' },
-    { hash: '#/crm/agenda', label: 'Agenda', view: 'agenda', badge: 'agenda' },
-    { hash: '#/crm/whatsapp', label: 'WhatsApp', view: 'whatsapp' },
-    { hash: '#/crm/meta', label: 'Meta Ads', view: 'meta' },
-    { hash: '#/crm/relatorios', label: 'Relatórios', view: 'reports' },
-    { hash: '#/crm/empresa', label: 'Empresa', view: 'company' },
-    { section: 'Conta' },
-    { hash: '#/crm/conta', label: 'Minha conta', view: 'account' }
+    { hash: '#/crm', label: 'Visão geral', view: 'dashboard', icon: '▦' },
+    { hash: '#/crm/funil', label: 'Funil', view: 'funnel', icon: '▤' },
+    { hash: '#/crm/leads', label: 'Leads', view: 'leads', icon: '◎' },
+    { hash: '#/crm/agenda', label: 'Agenda', view: 'agenda', badge: 'agenda', icon: '◷' },
+    { hash: '#/crm/whatsapp', label: 'WhatsApp', view: 'whatsapp', icon: '✆' },
+    { section: 'Comercial' },
+    { hash: '#/crm/meta', label: 'Meta Ads', view: 'meta', icon: '◈' },
+    { hash: '#/crm/relatorios', label: 'Relatórios', view: 'reports', icon: '▥' },
+    { section: 'Gestão' },
+    { hash: '#/crm/equipa', label: 'Equipa', view: 'team', icon: '◉' },
+    { section: 'Configurações' },
+    { hash: '#/crm/empresa', label: 'Empresa', view: 'company', icon: '⚙' },
+    { hash: '#/crm/conta', label: 'Minha conta', view: 'account', icon: '○' }
   ];
   var agendaBadgeCount = 0;
   function navForScope() { return session.scope === 'owner' ? OWNER_NAV : CLIENT_NAV; }
@@ -207,8 +241,8 @@
     var nav = navForScope();
     $('#sidebar-nav').innerHTML = nav.map(function (item) {
       if (item.section) return '<div class="nav-section">' + esc(item.section) + '</div>';
-      var badge = (item.badge === 'agenda' && agendaBadgeCount > 0) ? ' <span class="nav-badge">' + agendaBadgeCount + '</span>' : '';
-      return '<a href="' + item.hash + '" data-view="' + item.view + '">' + esc(item.label) + badge + '</a>';
+      var badge = (item.badge === 'agenda' && agendaBadgeCount > 0) ? '<span class="nav-badge">' + agendaBadgeCount + '</span>' : '';
+      return '<a href="' + item.hash + '" data-view="' + item.view + '"' + (item.icon ? ' title="' + esc(item.label) + '"' : '') + '>' + (item.icon ? '<span class="nav-ico" aria-hidden="true">' + esc(item.icon) + '</span>' : '') + '<span class="nav-lbl">' + esc(item.label) + '</span>' + badge + '</a>';
     }).join('');
     var newLeadBtn = $('#btn-new-lead-sidebar');
     if (newLeadBtn) {
@@ -220,11 +254,14 @@
       : '<strong>' + esc(session.company ? session.company.name : 'Cliente') + '</strong>CRM da empresa';
     var backBtn = $('#btn-back-owner');
     if (backBtn) backBtn.hidden = !isImpersonating();
+    try { $('#shell').classList.toggle('collapsed', localStorage.getItem('workhub_sidebar_collapsed') === '1'); } catch (e) {}
+    updateTopbar();
     if (!location.hash || location.hash === '#/' || location.hash === '#') location.hash = defaultHash();
     route();
   }
   function setActiveNav(view) {
-    $all('#sidebar-nav a').forEach(function (a) { a.classList.toggle('active', a.dataset.view === view); });
+    var hash = (location.hash || '').split('?')[0];
+    $all('#sidebar-nav a').forEach(function (a) { a.classList.toggle('active', a.getAttribute('href') === hash); });
   }
   function refreshAgendaBadge() {
     var a = document.querySelector('#sidebar-nav a[data-view="agenda"]');
@@ -232,6 +269,108 @@
     var b = a.querySelector('.nav-badge');
     if (agendaBadgeCount > 0) { if (b) b.textContent = agendaBadgeCount; else a.insertAdjacentHTML('beforeend', ' <span class="nav-badge">' + agendaBadgeCount + '</span>'); }
     else if (b) b.remove();
+    updateBellDot();
+  }
+
+
+  /* ---------- Topbar: empresa, pesquisa, notificações, perfil ---------- */
+  function updateTopbar() {
+    var nameEl = document.querySelector('#topbar-company .name');
+    var isOwner = session.scope === 'owner';
+    var name = isOwner ? 'Worklab' : (session.company ? session.company.name : 'Cliente');
+    if (nameEl) nameEl.textContent = name;
+    var search = $('#topbar-search');
+    if (search) search.placeholder = isOwner ? 'Pesquisar empresas…' : 'Pesquisar leads…';
+    var pName = $('#topbar-profile-name'), pRole = $('#topbar-profile-role'), pAv = $('#topbar-avatar');
+    if (pName) pName.textContent = name;
+    if (pRole) pRole.textContent = isOwner ? 'Área do dono' : 'CRM da empresa';
+    if (pAv) pAv.textContent = initials(name);
+    updateBellDot();
+    if (isOwner) {
+      get('/api/owner/overview').then(function (o) {
+        var pending = ((o && o.company_list) || []).filter(function (c) { return c.status === 'pending_approval'; }).length;
+        updateBellDot(pending);
+      }).catch(function () {});
+    }
+  }
+  function updateBellDot(count) {
+    var dot = $('#topbar-bell-dot');
+    if (!dot) return;
+    var n = count != null ? count : (session.scope === 'owner' ? 0 : agendaBadgeCount);
+    dot.hidden = !(n > 0);
+  }
+  async function toggleNotifPanel() {
+    var panel = $('#topbar-notif'); if (!panel) return;
+    var bell = $('#topbar-bell');
+    if (!panel.hidden) { panel.hidden = true; if (bell) bell.setAttribute('aria-expanded', 'false'); return; }
+    panel.innerHTML = '<div class="notif-head">Notificações</div><div class="notif-item">A carregar…</div>';
+    panel.hidden = false; if (bell) bell.setAttribute('aria-expanded', 'true');
+    try {
+      if (session.scope === 'owner') {
+        var o = await get('/api/owner/overview');
+        var pending = ((o && o.company_list) || []).filter(function (c) { return c.status === 'pending_approval'; });
+        panel.innerHTML = '<div class="notif-head">Notificações</div>' +
+          (pending.length ? pending.map(function (c) { return '<a class="notif-item" href="#/owner/empresas"><strong>' + esc(c.name) + '</strong><br><span class="small">Aguarda aprovação</span></a>'; }).join('') : '<div class="notif-item">Nada pendente.</div>');
+      } else {
+        var f = await get('/api/crm/followups');
+        var list = Array.isArray(f) ? f : (f.followups || []);
+        var now = new Date();
+        var late = list.filter(function (x) { return !x.done && !x.completed && x.due_at && new Date(x.due_at) < now; }).slice(0, 5);
+        panel.innerHTML = '<div class="notif-head">Follow-ups em atraso</div>' +
+          (late.length ? late.map(function (x) { return '<a class="notif-item" href="#/crm/agenda"><strong>' + esc(x.title || 'Follow-up') + '</strong><br><span class="small">' + esc(x.lead_name || '') + ' · ' + relTime(x.due_at) + '</span></a>'; }).join('') + '<a class="notif-item" href="#/crm/agenda"><strong>Ver agenda →</strong></a>' : '<div class="notif-item">Nada em atraso. Bom trabalho.</div>');
+      }
+    } catch (e) {
+      panel.innerHTML = '<div class="notif-head">Notificações</div><div class="notif-item">Não foi possível carregar as notificações.</div>';
+    }
+  }
+  function bindTopbar() {
+    var toggle = $('#sidebar-toggle');
+    if (toggle) toggle.addEventListener('click', function () {
+      var shell = $('#shell');
+      if (window.matchMedia('(max-width: 860px)').matches) {
+        var open = shell.classList.toggle('mobile-open');
+        shell.classList.remove('collapsed');
+        $('#sidebar-backdrop').hidden = !open;
+      } else {
+        var collapsed = shell.classList.toggle('collapsed');
+        try { localStorage.setItem('workhub_sidebar_collapsed', collapsed ? '1' : '0'); } catch (e) {}
+      }
+    });
+    var search = $('#topbar-search');
+    if (search) search.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      var q = search.value.trim();
+      if (session.scope === 'owner') {
+        window.__companySearch = q;
+        if (location.hash === '#/owner/empresas') route(); else location.hash = '#/owner/empresas';
+      } else {
+        window.__leadSearchQuery = q;
+        if (location.hash === '#/crm/leads') route(); else location.hash = '#/crm/leads';
+      }
+      search.blur();
+    });
+    var bell = $('#topbar-bell');
+    if (bell) bell.addEventListener('click', function (e) { e.stopPropagation(); toggleNotifPanel(); });
+    document.addEventListener('click', function (e) {
+      var panel = $('#topbar-notif');
+      if (panel && !panel.hidden && !e.target.closest('#topbar-notif') && !e.target.closest('#topbar-bell')) panel.hidden = true;
+      $all('.row-menu').forEach(function (m) { m.hidden = true; });
+    });
+    var companyBtn = $('#topbar-company');
+    if (companyBtn) companyBtn.addEventListener('click', function () {
+      location.hash = session.scope === 'owner' ? '#/owner/empresas' : '#/crm/empresa';
+    });
+    var profileBtn = $('#topbar-profile');
+    if (profileBtn) profileBtn.addEventListener('click', function () {
+      location.hash = session.scope === 'owner' ? '#/owner' : '#/crm/conta';
+    });
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        var s = $('#topbar-search');
+        if (s && !$('#shell').hidden) { e.preventDefault(); s.focus(); }
+      }
+      if (e.key === 'Escape') { var p = $('#topbar-notif'); if (p) p.hidden = true; closeSidebarMobile(); }
+    });
   }
 
   /* ---------- Router ---------- */
@@ -241,18 +380,20 @@
     'dashboard': renderDashboard, 'funnel': renderFunnel, 'leads': renderLeads,
     'agenda': renderAgenda, 'meta': renderMeta, 'reports': renderReports,
     'whatsapp': renderWhatsApp, 'company': renderCompany, 'projects': renderProjects,
-    'account': renderAccount
+    'account': renderAccount, 'team': renderTeamView
   };
   var ownerFinanceTab = 'entries'; // 'entries' | 'contracts'
   var metaRefreshTimer = null; // auto-refresh do relatório Meta Ads (60 s)
   var waRefreshTimer = null; // auto-refresh da lista de conversas do WhatsApp (30 s)
+  var lastRoutedHash = null; // último hash realmente renderizado (evita duplo render no fallback de clique)
   function route() {
     if (!session.token) { showLogin(); return; }
     var hash = location.hash || defaultHash();
+    lastRoutedHash = hash;
     // Redirecionamentos das rotas antigas do dono (sem vista própria):
-    // #/owner/contratos → Financeiro, separador Contratos;
+    // #/owner/contratos tem item próprio no nav e só muda o separador;
     // #/owner/auditoria → Painel (secção Auditoria recente).
-    if (hash === '#/owner/contratos') { ownerFinanceTab = 'contracts'; location.hash = '#/owner/financeiro'; return; }
+    if (hash === '#/owner/contratos') { ownerFinanceTab = 'contracts'; }
     if (hash === '#/owner/auditoria') { location.hash = '#/owner'; return; }
     var nav = navForScope();
     var found = null;
@@ -271,7 +412,7 @@
     });
   }
   function closeSidebarMobile() {
-    $('#sidebar').classList.remove('open'); $('#sidebar-backdrop').hidden = true;
+    $('#shell').classList.remove('mobile-open'); $('#sidebar-backdrop').hidden = true;
   }
 
   /* ---------- Modal ---------- */
@@ -301,8 +442,7 @@
       (sub ? '<div class="small muted">' + esc(sub) + '</div>' : '') + '</div>';
   }
   function stageBadge(stage) {
-    var cls = stage === 'venda_realizada' ? 'badge-green' : stage === 'perdido' ? 'badge-red' : stage === 'novo' ? 'badge-gold' : '';
-    return '<span class="badge ' + cls + '">' + esc(STAGE_LABEL[stage] || stage || '—') + '</span>';
+    return '<span class="stage s-' + esc(stage || 'novo') + '"><i></i>' + esc(STAGE_LABEL[stage] || stage || '—') + '</span>';
   }
 
   /* ================= OWNER ================= */
@@ -428,6 +568,11 @@
   async function renderOwnerCompanies(viewEl) {
     var companies = await get('/api/owner/companies');
     var list = Array.isArray(companies) ? companies : (companies.companies || []);
+    var searchQ = (window.__companySearch || '').trim(); window.__companySearch = '';
+    if (searchQ) {
+      var ql = searchQ.toLowerCase();
+      list = list.filter(function (c) { return [c.name, c.email, c.contact_name].join(' ').toLowerCase().includes(ql); });
+    }
     viewEl.innerHTML = viewHead('Empresas clientes', 'Área só sua: todas as empresas clientes, contratos e o financeiro da Worklab.', '<button class="btn btn-gold" id="btn-new-company">+ Cadastrar empresa</button>') +
       (list.length
         ? '<div class="grid grid-2">' + list.map(function (c) {
@@ -436,6 +581,12 @@
             '<button class="btn btn-danger btn-sm" data-act="delete" data-id="' + esc(c.id) + '" data-name="' + esc(c.name) + '">Remover empresa e o CRM dela</button></div></div>';
         }).join('') + '</div>'
         : '<div class="empty"><strong>Nenhuma empresa cadastrada</strong>As empresas que cadastrares aqui são os teus clientes: cada uma tem acesso apenas ao CRM dela, com os leads, o funil e o Meta dela.<br><br><button class="btn btn-gold" id="btn-new-company-empty">Cadastrar a primeira empresa</button></div>');
+    if (searchQ) {
+      var headEl = viewEl.querySelector('.view-head');
+      if (headEl) headEl.insertAdjacentHTML('afterend', '<p class="note">A mostrar resultados para “' + esc(searchQ) + '” — <a href="#" id="btn-clear-company-search">limpar pesquisa</a></p>');
+      var clr = $('#btn-clear-company-search');
+      if (clr) clr.addEventListener('click', function (e) { e.preventDefault(); route(); });
+    }
     var openForm = function () { openCompanyModal(null); };
     var nb = $('#btn-new-company'); if (nb) nb.addEventListener('click', openForm);
     var nbe = $('#btn-new-company-empty'); if (nbe) nbe.addEventListener('click', openForm);
@@ -592,10 +743,10 @@
           return '<div class="finance-row"><button class="check-circle' + (st === 'paid' ? ' paid' : '') + '" data-toggle-paid="' + esc(e.id) + '" data-paid="' + (st === 'paid' ? '1' : '0') + '" title="Marcar como pago/pendente" aria-label="Marcar como pago ou pendente">✓</button>' +
             '<div class="finance-main"><strong>' + esc(e.description || '—') + '</strong><br><span class="small muted">' + (isPayable ? 'A pagar' : 'A receber') + ' · vence ' + fmtDate(e.date || e.due_date) + (e.company ? ' · ' + esc(e.company) : '') + '</span></div>' +
             '<span class="finance-value' + (isPayable ? ' expense' : '') + '">' + (isPayable ? '−' : '+') + money(val) + '</span> ' + badge +
-            ' <button class="btn btn-sm btn-danger" data-del-finance="' + esc(e.id) + '" title="Apagar lançamento" aria-label="Apagar lançamento">🗑</button></div>';
+            ' <button class="btn btn-sm btn-danger" data-del-finance="' + esc(e.id) + '" title="Apagar lançamento" aria-label="Apagar lançamento">Apagar</button></div>';
         }).join('') : emptyState('Nenhum lançamento', 'Regista mensalidades a receber e contas a pagar para saberes sempre o que entra, o que sai e o que está atrasado.')) + '</div>';
     } else {
-      html += '<div class="card" style="background:var(--ink)"><div class="view-head" style="margin-bottom:0"><div><p class="small muted">Receita mensal recorrente (contratos ativos)</p><div style="font-size:30px;font-weight:800;color:var(--accent-strong)">' + (activeContracts.length ? money(recurring) + '/mês' : '—') + '</div></div>' +
+      html += '<div class="card"><div class="finance-summary"><div><p class="small muted">Receita mensal recorrente (contratos ativos)</p><div class="finance-summary-value">' + (activeContracts.length ? money(recurring) + '/mês' : '—') + '</div></div>' +
         '<div class="actions"><button class="btn btn-gold" id="btn-new-contract">+ Novo contrato</button></div></div></div>' +
         (contracts.length
           ? '<div class="grid grid-2 mt">' + contracts.map(function (c) {
@@ -631,7 +782,7 @@
       b.addEventListener('click', async function () {
         if (!b.dataset.armed) {
           b.dataset.armed = '1'; b.textContent = 'Confirmar?';
-          setTimeout(function () { delete b.dataset.armed; b.textContent = '🗑'; }, 4000);
+          setTimeout(function () { delete b.dataset.armed; b.textContent = 'Apagar'; }, 4000);
           return;
         }
         try { await del('/api/owner/finance/' + encodeURIComponent(b.dataset.delFinance)); toast('Lançamento apagado.'); route(); }
@@ -732,76 +883,116 @@
     var dueToday = d.followups_today != null ? d.followups_today : null;
     agendaBadgeCount = overdue || 0;
     var companyName = session.company ? session.company.name : 'o teu CRM';
-    var metaLeads = d.meta_leads || [];
     var followups = d.followups_due || d.followups || [];
     var team = d.team || [];
     var months = d.finance_months || [];
     var funnel = d.funnel_by_stage || STAGES.map(function (st) { return { stage: st[0], count: Number(byStage[st[0]] || 0), pct: total ? Math.round(Number(byStage[st[0]] || 0) / total * 100) : 0, value_cents: 0 }; });
-    var attention = d.followups_attention || [];
     var bySource = d.leads_by_source || [];
     var maxMonth = Math.max.apply(null, months.map(function (m) { return m.value_cents || 0; }).concat([0]));
     var donutTotal = (openValue || 0) + (wonValue || 0) + (lostValue || 0);
     function donutStyle() {
       if (!donutTotal) return 'background:var(--surface-alt)';
       var p1 = (openValue || 0) / donutTotal * 360, p2 = (wonValue || 0) / donutTotal * 360;
-      return 'background:conic-gradient(#4a7fb5 0deg ' + p1 + 'deg, #43b581 ' + p1 + 'deg ' + (p1 + p2) + 'deg, #e0655a ' + (p1 + p2) + 'deg 360deg)';
+      return 'background:conic-gradient(#4a7fb5 0deg ' + p1 + 'deg, #2e7d4f ' + p1 + 'deg ' + (p1 + p2) + 'deg, #b3372e ' + (p1 + p2) + 'deg 360deg)';
     }
+    var allLeads = await get('/api/crm/leads').catch(function () { return []; });
+    var leadArr = Array.isArray(allLeads) ? allLeads : (allLeads.leads || []);
+    var recent = leadArr.slice().sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); }).slice(0, 5);
+    var sourceColors = ['#3538CD', '#12B76A', '#B49559', '#7A5AF8', '#DC6803'];
+    var maxSource = Math.max.apply(null, bySource.map(function (x) { return x.count; }).concat([1]));
+    var topSource = bySource.slice().sort(function (a, b) { return b.count - a.count; })[0];
+    var oldestLate = null;
+    followups.forEach(function (f) {
+      if (f.due_at && new Date(f.due_at) < new Date() && (!oldestLate || f.due_at < oldestLate)) oldestLate = f.due_at;
+    });
+
+    var bannerHtml = '';
+    if (overdue) {
+      bannerHtml = '<div class="banner" role="status"><div><strong>' + overdue + ' follow-up' + (overdue === 1 ? '' : 's') + ' atrasado' + (overdue === 1 ? '' : 's') + '.</strong>' + (oldestLate ? ' O mais antigo é de ' + relTime(oldestLate) + ' — começa por aí.' : '') + '</div><a href="#/crm/agenda">Ver agenda →</a></div>';
+    }
+
     var html = '<p class="dash-banner">Estás no CRM de ' + esc(companyName) + ' — só os dados desta empresa aparecem aqui.</p>' +
-      '<div class="view-head"><div><p class="view-eyebrow">' + esc(String(companyName).toUpperCase()) + ' · Dashboard</p><h1>Dashboard</h1><p>Os números da operação comercial, num relance.</p></div></div>' +
-      '<div class="grid grid-4">' +
-      '<div class="card kpi"><div class="kpi-icon">👥</div><div><div class="stat-num">' + num(openLeads) + '</div><div class="stat-label">Leads em aberto</div><div class="small muted">' + num(total) + ' no total</div></div></div>' +
-      '<div class="card kpi"><div class="kpi-icon">💰</div><div><div class="stat-num">' + (openValue != null ? money(openValue) : '—') + '</div><div class="stat-label">Valor em negociação</div><div class="small muted">soma das etapas abertas</div></div></div>' +
-      '<div class="card kpi"><div class="kpi-icon">🏆</div><div><div class="stat-num">' + (wonValue != null ? money(wonValue) : '—') + '</div><div class="stat-label">Vendas ganhas</div><div class="small muted">' + wonCount + ' fechada(s)' + (d.conversion_pct != null ? ' · conversão de ' + d.conversion_pct + '%' : '') + '</div></div></div>' +
-      '<div class="card kpi"><div class="kpi-icon kpi-warn">⚠</div><div><div class="stat-num" style="color:var(--danger)">' + (overdue != null ? num(overdue) : '—') + '</div><div class="stat-label">Follow-ups atrasados</div><div class="small muted">' + (dueToday != null ? dueToday + ' para hoje' : '') + '</div></div></div>' +
-      '</div>' +
-      '<div class="grid grid-4 mt">' +
-      '<div class="card"><div class="card-head"><h3>Leads chegando do Meta Ads</h3>' + (d.meta_new_count ? '<span class="badge badge-red">' + d.meta_new_count + ' novos</span>' : '') + '</div>' +
-      (metaLeads.length ? metaLeads.map(function (l) {
-        return '<div class="meta-row"><div class="avatar">' + esc(String(l.name || '?').charAt(0).toUpperCase()) + '</div>' +
-          '<div class="meta-main"><strong>' + esc(l.name || 'Sem nome') + '</strong><br><span class="small muted">Meta Ads · ' + fmtDateTime(l.created_at) + '</span></div>' +
-          '<div class="meta-right"><strong>' + (Number(l.value_cents) ? money(Number(l.value_cents) / 100) : '—') + '</strong><br><span class="small" style="color:var(--accent)">' + esc(STAGE_LABEL[l.stage] || l.stage || '') + '</span></div></div>';
-      }).join('') : emptyState('Ainda não há leads do Meta Ads', 'Os leads das campanhas de formulário vão aparecer aqui.')) + '</div>' +
-      '<div class="card"><div class="card-head"><h3>Tarefas e Follow-ups</h3><a href="#/crm/agenda" class="small">Agenda →</a></div>' +
-      (followups.length ? followups.map(function (f) {
-        var late = f.due_at && new Date(f.due_at) < new Date();
-        return '<div class="fu-row"><div class="fu-main"><strong class="clamp-2">' + esc(f.title || 'Follow-up') + '</strong><br><span class="small muted">' + esc(f.lead_name || '') + ' · ' + relTime(f.due_at) + '</span></div>' +
-          '<span class="badge ' + (late ? 'badge-red' : 'badge-gold') + '">' + (late ? 'atrasado' : 'hoje') + '</span></div>';
-      }).join('') : emptyState('Agenda em dia', 'Nenhum follow-up pendente.')) + '</div>' +
-      '<div class="card"><div class="card-head"><h3>Equipe</h3></div>' +
-      (team.length ? '<div class="team-grid">' + team.map(function (m) {
-        return '<div class="team-card"><div class="avatar avatar-lg">' + esc(String(m.name || '?').charAt(0).toUpperCase()) + '</div><strong>' + esc(m.name || '') + '</strong><span class="small muted">' + esc(m.role || '') + '</span><span class="small" style="color:var(--ok)">● ' + m.leads_count + ' lead(s)' + (m.won_count ? ' · ' + m.won_count + ' ganho(s)' : '') + '</span></div>';
-      }).join('') + '</div>' : emptyState('Sem membros registados', 'Adiciona a equipa em Empresa para distribuir leads.')) + '</div>' +
-      '<div class="card"><div class="card-head"><h3>Financeiro</h3><span class="small muted">vendas · 6 meses</span></div>' +
-      '<p class="small muted">Vendas ganhas por mês</p><p style="text-align:right"><strong>' + money(wonValue || 0) + '</strong></p>' +
-      '<div class="bar-chart">' + months.map(function (m) {
-        var h = maxMonth ? Math.max(6, Math.round((m.value_cents || 0) / maxMonth * 72)) : 6;
-        return '<div class="bar-col"><div class="bar" style="height:' + h + 'px"></div><span>' + esc(m.label || '') + '</span></div>';
-      }).join('') + '</div>' +
+      '<div class="view-head"><div><p class="view-eyebrow">' + esc(String(companyName).toUpperCase()) + ' · Visão geral</p><h1>Visão geral</h1><p>Os números da operação comercial, num relance.</p></div>' +
+      '<div class="actions"><button class="btn btn-gold" type="button" data-qa="new-lead">+ Novo lead</button></div></div>' +
+      bannerHtml +
+      '<section class="kpis" aria-label="Indicadores">' +
+      '<article class="card kpi"><div class="kpi-label"><span>Leads em aberto</span></div><div class="kpi-value">' + num(openLeads) + '</div><div class="kpi-sub"><b>' + num(total) + '</b> no total</div></article>' +
+      '<article class="card kpi"><div class="kpi-label"><span>Valor em negociação</span></div><div class="kpi-value">' + (openValue != null ? moneyShort(openValue) : '—') + '</div><div class="kpi-sub">Soma das etapas em aberto</div></article>' +
+      '<article class="card kpi"><div class="kpi-label"><span>Vendas ganhas</span></div><div class="kpi-value">' + (wonValue != null ? moneyShort(wonValue) : '—') + '</div><div class="kpi-sub"><b>' + wonCount + '</b> fechada(s)' + (d.conversion_pct != null ? ' · conversão de <b>' + d.conversion_pct + '%</b>' : '') + '</div></article>' +
+      '<article class="card kpi"><div class="kpi-label"><span>Follow-ups atrasados</span></div><div class="kpi-value' + (overdue ? ' red' : '') + '">' + (overdue != null ? num(overdue) : '—') + '</div><div class="kpi-sub"><b>' + (dueToday != null ? dueToday : '—') + '</b> para hoje</div></article>' +
+      '</section>' +
+      '<section class="grid2">' +
+      '<article class="card panel"><div class="panel-head"><div><h2>Evolução comercial</h2><p>Vendas ganhas por mês, últimos 6 meses</p></div>' + (months.length ? '<span class="panel-link">' + esc(months[months.length - 1].label || '') + '</span>' : '') + '</div>' +
+      (months.length ? '<div class="chart">' + months.map(function (m) {
+        var val = (m.value_cents || 0) / 100;
+        var h = maxMonth ? Math.max(4, Math.round((m.value_cents || 0) / maxMonth * 118)) : 4;
+        var isTop = val > 0 && (m.value_cents || 0) === maxMonth;
+        return '<div class="col"><div class="bar-val' + (val ? '' : ' zero') + '">' + moneyShort(val) + '</div><div class="bar-wrap"><div class="bar' + (isTop ? ' gold' : '') + '" style="height:' + h + 'px"></div></div><div class="col-lbl">' + esc(m.label || '') + '</div></div>';
+      }).join('') + '</div>' : emptyState('Sem dados de vendas por mês', 'As vendas ganhas vão aparecer aqui por mês.')) +
+      '<p class="note">Meses sem vendas aparecem a zero — nenhum valor é estimado.</p>' +
       '<div class="donut-wrap"><div class="donut" style="' + donutStyle() + '"></div><div class="donut-legend">' +
       '<div><span class="dot" style="background:#4a7fb5"></span> Em negociação <strong>' + money(openValue || 0) + '</strong></div>' +
-      '<div><span class="dot" style="background:#43b581"></span> Ganho <strong>' + money(wonValue || 0) + '</strong></div>' +
-      '<div><span class="dot" style="background:#e0655a"></span> Perdido <strong>' + money(lostValue || 0) + '</strong></div>' +
-      '</div></div></div></div>' +
-      '<div class="grid dash-bottom mt"><div class="card"><div class="card-head"><h3>Funil por etapa</h3><span class="small muted">' + openLeads + ' em aberto · ' + wonCount + ' ganho(s) · ' + lostCount + ' perdido(s)</span></div>' +
+      '<div><span class="dot" style="background:#2e7d4f"></span> Ganho <strong>' + money(wonValue || 0) + '</strong></div>' +
+      '<div><span class="dot" style="background:#b3372e"></span> Perdido <strong>' + money(lostValue || 0) + '</strong></div>' +
+      '</div></div></article>' +
+      '<article class="card panel"><div class="panel-head"><div><h2>Funil por etapa</h2><p>' + openLeads + ' em aberto · ' + wonCount + ' ganho(s) · ' + lostCount + ' perdido(s)</p></div><a class="panel-link" href="#/crm/funil">Abrir funil →</a></div>' +
       funnel.map(function (f) {
         var label = STAGE_LABEL[f.stage] || f.stage;
-        return '<div class="funnel-row"><span class="funnel-label"><span class="dot" style="background:var(--stage-color,#4a7fb5)"></span>' + esc(label) + '</span>' +
-          '<div class="funnel-bar"><div class="funnel-fill" data-stage="' + esc(f.stage) + '" style="width:' + (f.pct || 0) + '%"></div></div>' +
-          '<strong>' + f.count + '</strong><span class="small muted">' + (f.pct || 0) + '%</span><strong>' + money((f.value_cents || 0) / 100) + '</strong></div>';
-      }).join('') + '</div>' +
-      '<div class="card"><div class="card-head"><h3>Precisa de atenção</h3><a href="#/crm/agenda" class="small">Agenda →</a></div>' +
-      (attention.length ? attention.map(function (f) {
+        var color = STAGE_COLOR[f.stage] || '#4a7fb5';
+        var pct = f.pct != null ? f.pct : (total ? Math.round(f.count / total * 100) : 0);
+        return '<div class="funnel-row"><div class="funnel-top"><span class="dot" style="background:' + color + '"></span><span class="funnel-name">' + esc(label) + '</span><span class="funnel-count">' + f.count + '</span><span class="funnel-pct">' + pct + '%</span><span class="funnel-val">' + money((f.value_cents || 0) / 100) + '</span></div><div class="track"><div class="fill" style="width:' + pct + '%;background:' + color + '"></div></div></div>';
+      }).join('') + '</article></section>' +
+      '<section class="grid2">' +
+      '<article class="card panel"><div class="panel-head"><div><h2>Leads recentes</h2><p>Últimos leads de ' + esc(companyName) + '</p></div><a class="panel-link" href="#/crm/leads">Ver todos →</a></div>' +
+      (recent.length ? '<div class="table-wrap" style="border:0"><table class="table"><thead><tr><th>Lead</th><th>Etapa</th><th>Origem</th><th style="text-align:right">Valor</th><th aria-label="Ações"></th></tr></thead><tbody>' +
+        recent.map(function (l) {
+          return '<tr><td><div class="lead-cell"><span class="avatar avatar-sm">' + esc(initials(l.name)) + '</span><strong>' + esc(l.name || 'Sem nome') + '</strong></div></td><td>' + stageBadge(l.stage) + '</td><td class="origin">' + esc(sourceLabel(l.source || l.origin)) + '</td><td class="value">' + (Number(l.value_cents) ? money(Number(l.value_cents) / 100) : '—') + '</td><td class="menu-cell"><button class="dots" type="button" data-menu-btn aria-label="Ações de ' + esc(l.name || 'lead') + '">···</button><div class="row-menu" hidden><button type="button" data-view-lead="' + esc(l.id) + '">Ver detalhe</button><button type="button" data-edit-lead="' + esc(l.id) + '">Editar</button></div></td></tr>';
+        }).join('') + '</tbody></table></div>' : emptyState('Ainda não há leads', 'Os leads das campanhas de formulário vão aparecer aqui.')) + '</article>' +
+      '<article class="card panel" id="followups"><div class="panel-head"><div><h2>Follow-ups</h2><p>' + (overdue != null ? overdue + ' atrasados' : '') + (dueToday != null ? ' · ' + dueToday + ' para hoje' : '') + ' — clica no círculo para concluir</p></div><a class="panel-link" href="#/crm/agenda">Ver agenda →</a></div>' +
+      (followups.length ? '<div class="fu-list">' + followups.map(function (f) {
         var late = f.due_at && new Date(f.due_at) < new Date();
-        return '<div class="fu-row"><div class="fu-main"><strong class="clamp-2">' + esc(f.title || 'Follow-up') + '</strong><br><span class="small muted">' + esc(f.lead_name || '') + ' · ' + relTime(f.due_at) + '</span></div>' +
-          '<span class="badge ' + (late ? 'badge-red' : 'badge-gold') + '">' + (late ? 'atrasado' : 'hoje') + '</span> ' + (f.lead_stage ? stageBadge(f.lead_stage) : '') + '</div>';
-      }).join('') : emptyState('Agenda em dia', 'Nenhum follow-up atrasado nem para hoje. Bom trabalho.')) +
-      '<h3 class="mt">Leads por origem</h3>' +
-      (bySource.length ? bySource.map(function (o) {
-        var max = Math.max.apply(null, bySource.map(function (x) { return x.count; }).concat([1]));
-        return '<div class="origin-row"><span>' + esc(sourceLabel(o.source)) + '</span><div class="funnel-bar"><div class="funnel-fill" style="width:' + Math.round(o.count / max * 100) + '%"></div></div><strong>' + o.count + '</strong></div>';
-      }).join('') : '') + '</div></div>';
+        return '<div class="fu"><button class="check" type="button" data-fu-done="' + esc(f.id) + '" aria-label="Concluir: ' + esc(f.title || 'Follow-up') + '"></button><div class="fu-body"><div class="fu-title">' + esc(f.title || 'Follow-up') + '</div><div class="fu-meta">' + esc(f.lead_name || '') + ' · ' + relTime(f.due_at) + '</div></div><span class="tag ' + (late ? 'tag-red' : 'tag-gold') + '">' + (late ? 'Atrasado' : 'Hoje') + '</span></div>';
+      }).join('') + '</div>' : emptyState('Agenda em dia', 'Nenhum follow-up pendente.')) + '</article></section>' +
+      '<section class="grid2">' +
+      '<article class="card panel"><div class="panel-head"><div><h2>Leads por origem</h2><p>De onde vêm os ' + num(total) + ' leads</p></div></div>' +
+      (bySource.length ? bySource.map(function (o, i) {
+        return '<div class="origin-row"><span class="oname">' + esc(sourceLabel(o.source)) + '</span><div class="otrack"><div class="ofill" style="width:' + Math.round(o.count / maxSource * 100) + '%;background:' + sourceColors[i % sourceColors.length] + '"></div></div><span class="ocount">' + o.count + '</span></div>';
+      }).join('') + (topSource && total ? '<p class="note"><strong style="color:var(--text)">' + Math.round(topSource.count / total * 100) + '% dos leads</strong> chegam por ' + esc(sourceLabel(topSource.source)) + ' — o canal principal de ' + esc(companyName) + '.</p>' : '') : emptyState('Sem dados de origem', 'A origem dos leads aparece aqui quando houver leads.')) + '</article>' +
+      '<article class="card panel"><div class="panel-head"><div><h2>Ações rápidas</h2><p>Atalhos da operação</p></div></div>' +
+      '<div class="qa-grid">' +
+      '<button class="qa" type="button" data-qa="new-lead"><span class="qico">+</span> Novo lead</button>' +
+      '<button class="qa" type="button" data-qa="whatsapp"><span class="qico">✆</span> Abrir WhatsApp</button>' +
+      '<button class="qa" type="button" data-qa="sync-meta"><span class="qico">↻</span> Sincronizar Meta Ads</button>' +
+      '<button class="qa" type="button" data-qa="agenda"><span class="qico">◷</span> Ver agenda de hoje</button>' +
+      '</div>' +
+      (team.length ? '<p class="note">Equipa: ' + team.map(function (m) { return '<strong style="color:var(--text)">' + esc(m.name || '') + '</strong>' + (m.role ? ' (' + esc(m.role) + ')' : ''); }).join(' · ') + '.</p>' : '') +
+      '</article></section>';
     viewEl.innerHTML = html;
     refreshAgendaBadge();
+    bindRowMenus(viewEl);
+    bindLeadRows(viewEl);
+    $all('[data-fu-done]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try { await post('/api/crm/followups/' + encodeURIComponent(b.dataset.fuDone) + '/done', {}); toast('Follow-up concluído.'); route(); }
+        catch (e) { showError(e.message); }
+      });
+    });
+    $all('[data-qa]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        var qa = b.dataset.qa;
+        if (qa === 'new-lead') openLeadForm(null);
+        else if (qa === 'whatsapp') location.hash = '#/crm/whatsapp';
+        else if (qa === 'agenda') location.hash = '#/crm/agenda';
+        else if (qa === 'sync-meta') {
+          b.disabled = true;
+          try {
+            var r = await post('/api/crm/meta/sync', {});
+            var l = (r && r.leads) || {};
+            toast('Sincronização concluída: ' + (l.imported || 0) + ' novo(s) lead(s).'); route();
+          } catch (e) { showError(e.message); b.disabled = false; }
+        }
+      });
+    });
   }
   async function renderAccount(viewEl) {
     var c = session.company || {};
@@ -860,9 +1051,9 @@
   }
   function kanbanCard(l) {
     return '<div class="kanban-card" draggable="true" data-id="' + esc(l.id) + '" data-lead="' + esc(l.id) + '">' +
-      '<strong>' + esc(l.name || 'Sem nome') + '</strong>' +
+      '<div style="display:flex;gap:8px;align-items:center;margin-bottom:2px"><span class="avatar avatar-sm">' + esc(initials(l.name)) + '</span><strong style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(l.name || 'Sem nome') + '</strong></div>' +
       '<span class="small">' + esc(l.phone || l.email || '') + '</span><br>' +
-      '<span class="small" style="font-weight:700;color:var(--accent)">' + (Number(l.value_cents) ? money(Number(l.value_cents) / 100) : '') + '</span>' +
+      '<span class="small" style="font-weight:700;color:var(--gold-dark)">' + (Number(l.value_cents) ? money(Number(l.value_cents) / 100) : '') + '</span> ' +
       '<span class="small muted">' + esc(sourceLabel(l.source || l.origin)) + ' · ' + fmtDate(l.created_at) + '</span>' +
       '<div class="stage-move"><select data-move="' + esc(l.id) + '" aria-label="Mudar etapa">' +
       '<option value="">Mover para…</option>' + STAGES.map(function (s) { return '<option value="' + s[0] + '"' + ((l.stage || 'novo') === s[0] ? ' disabled' : '') + '>' + esc(s[1]) + '</option>'; }).join('') +
@@ -943,17 +1134,25 @@
     var leads = await get('/api/crm/leads');
     var list = Array.isArray(leads) ? leads : (leads.leads || []);
     var fields = await getCustomFields();
+    var presetQ = window.__leadSearchQuery || ''; window.__leadSearchQuery = '';
+    var allLeadsList = list;
+    if (presetQ) {
+      var pq = presetQ.toLowerCase();
+      list = list.filter(function (l) { return [l.name, l.phone, l.email].join(' ').toLowerCase().includes(pq); });
+    }
     viewEl.innerHTML = viewHead('Leads', 'Todos os leads da empresa, com pesquisa e campos personalizados.', '<button class="btn btn-gold" id="btn-new-lead">Novo lead</button>') +
-      '<div class="card"><label style="margin-bottom:0">Pesquisar<input id="lead-search" placeholder="Pesquisa por nome, telefone ou e-mail…"></label></div>' +
+      '<div class="card"><label style="margin-bottom:0">Pesquisar<input id="lead-search" value="' + esc(presetQ) + '" placeholder="Pesquisa por nome, telefone ou e-mail…"></label></div>' +
       '<div class="mt" id="leads-table">' + leadsTable(list, fields) + '</div>';
     $('#btn-new-lead').addEventListener('click', function () { openLeadForm(null); });
     $('#lead-search').addEventListener('input', function (e) {
       var q = e.target.value.toLowerCase();
-      var filtered = list.filter(function (l) { return [l.name, l.phone, l.email].join(' ').toLowerCase().includes(q); });
+      var filtered = allLeadsList.filter(function (l) { return [l.name, l.phone, l.email].join(' ').toLowerCase().includes(q); });
       $('#leads-table').innerHTML = leadsTable(filtered, fields);
       bindLeadRows(viewEl);
+      bindRowMenus(viewEl);
     });
     bindLeadRows(viewEl);
+    bindRowMenus(viewEl);
   }
   function leadsTable(list, fields) {
     if (!list.length) return emptyState('Ainda não há leads', 'Os leads das campanhas de formulário vão aparecer aqui. Cria um lead manualmente com o botão “Novo lead”.');
@@ -962,13 +1161,13 @@
       '<th>Criado em</th><th>Ações</th></tr></thead><tbody>' +
       list.map(function (l) {
         var vals = l.custom_fields || l.custom || {};
-        return '<tr><td><strong>' + esc(l.name || 'Sem nome') + '</strong></td><td>' + esc(l.phone || '—') + '<br><span class="small muted">' + esc(l.email || '') + '</span></td>' +
+        return '<tr><td><div class="lead-cell"><span class="avatar avatar-sm">' + esc(initials(l.name)) + '</span><strong>' + esc(l.name || 'Sem nome') + '</strong></div></td><td>' + esc(l.phone || '—') + '<br><span class="small muted">' + esc(l.email || '') + '</span></td>' +
           '<td>' + stageBadge(l.stage) + '</td><td>' + esc(sourceLabel(l.source || l.origin)) + '</td><td><strong>' + (Number(l.value_cents) ? money(Number(l.value_cents) / 100) : '—') + '</strong></td>' +
           (fields || []).map(function (f) { var v = vals[f.id] != null ? vals[f.id] : (vals[f.name] != null ? vals[f.name] : (l[f.name] || '—')); return '<td>' + esc(v) + '</td>'; }).join('') +
-          '<td>' + fmtDate(l.created_at) + '</td><td><div class="actions">' +
-          '<button class="btn btn-sm" data-view-lead="' + esc(l.id) + '">Ver</button>' +
-          '<button class="btn btn-sm btn-outline" data-edit-lead="' + esc(l.id) + '">Editar</button>' +
-          '<button class="btn btn-sm btn-danger" data-del-lead="' + esc(l.id) + '">Eliminar</button></div></td></tr>';
+          '<td>' + fmtDate(l.created_at) + '</td><td class="menu-cell"><button class="dots" type="button" data-menu-btn aria-label="Ações de ' + esc(l.name || 'lead') + '">···</button>' +
+          '<div class="row-menu" hidden><button type="button" data-view-lead="' + esc(l.id) + '">Ver detalhe</button>' +
+          '<button type="button" data-edit-lead="' + esc(l.id) + '">Editar</button>' +
+          '<button type="button" class="danger" data-del-lead="' + esc(l.id) + '">Eliminar</button></div></td></tr>';
       }).join('') + '</tbody></table></div>';
   }
   function bindLeadRows(viewEl) {
@@ -1048,7 +1247,7 @@
     if (!ins) return emptyState('Ainda não há dados da campanha', 'Liga o Facebook acima e escolhe a conta, a campanha e o formulário.');
     var a = ins.account || {};
     function kpi(label, value, sub) {
-      return '<div class="card"><div class="stat-num">' + value + '</div><div class="stat-label">' + esc(label) + '</div>' + (sub ? '<div class="small muted">' + esc(sub) + '</div>' : '') + '</div>';
+      return '<div class="card kpi-card"><div class="stat-num">' + value + '</div><div class="stat-label">' + esc(label) + '</div>' + (sub ? '<div class="small muted">' + esc(sub) + '</div>' : '') + '</div>';
     }
     var camps = ins.campaigns || [];
     var src = ins.source === 'meta' ? 'Dados do Meta (ao vivo)' : 'Dados guardados da última sincronização';
@@ -1208,7 +1407,7 @@
         var steps = d.steps || [];
         box.innerHTML = steps.length
           ? '<div class="table-wrap"><table><tbody>' + steps.map(function (s) {
-              return '<tr><td>' + (s.ok ? '✅' : '❌') + '</td><td><strong>' + esc(s.label) + '</strong><br><span class="small muted">' + esc(s.detail || '') + '</span></td></tr>';
+              return '<tr><td><span class="' + (s.ok ? 'diag-ok' : 'diag-bad') + '">' + (s.ok ? '✓' : '✕') + '</span></td><td><strong>' + esc(s.label) + '</strong><br><span class="small muted">' + esc(s.detail || '') + '</span></td></tr>';
             }).join('') + '</tbody></table></div>' +
             '<p class="small muted">Leads de teste da ferramenta do Meta nem sempre chegam pelo webhook nem aparecem na lista do formulário — o teste definitivo é um lead real de anúncio.</p>'
           : '<p class="small muted">Sem resultado do diagnóstico.</p>';
@@ -1491,7 +1690,7 @@
         var r = await get('/api/crm/whatsapp/diagnose');
         var steps = (r && r.steps) || [];
         box.innerHTML = steps.length ? steps.map(function (st) {
-          return '<div class="list-item"><span>' + (st.ok ? '✅' : '❌') + ' <strong>' + esc(st.label) + '</strong><br><span class="small muted">' + esc(st.detail || '') + '</span></span></div>';
+          return '<div class="list-item"><span><span class="' + (st.ok ? 'diag-ok' : 'diag-bad') + '">' + (st.ok ? '✓' : '✕') + '</span> <strong>' + esc(st.label) + '</strong><br><span class="small muted">' + esc(st.detail || '') + '</span></span></div>';
         }).join('') : '<p class="small muted">Sem resultado.</p>';
       } catch (err) { box.innerHTML = '<p class="error-text">' + esc(err.message) + '</p>'; }
     });
@@ -1608,6 +1807,13 @@
     }
   }
 
+  function renderTeamView(viewEl) {
+    return renderCompany(viewEl).then(function () {
+      var t = document.getElementById('team-card');
+      if (t && typeof t.scrollIntoView === 'function') t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+
   /* ---------- Empresa ---------- */
   async function renderCompany(viewEl) {
     var company = await get('/api/crm/company').catch(function () { return null; });
@@ -1628,7 +1834,7 @@
       '<form id="form-field" class="mt"><label>Nome do campo<input name="label" required placeholder="Ex.: Data da viagem"></label>' +
       '<label>Tipo<select name="type"><option value="text">Texto</option><option value="date">Data</option><option value="number">Número</option></select></label>' +
       '<button class="btn" type="submit">Criar campo</button></form></div></div>' +
-      '<div class="card mt"><h3>Equipa</h3>' +
+      '<div class="card mt" id="team-card"><h3>Equipa</h3>' +
       (teamList.length ? teamList.map(function (m) { return '<div class="list-item"><span><strong>' + esc(m.name || m.email || 'Membro') + '</strong><br><span class="small muted">' + esc(m.role || m.email || '') + '</span></span></div>'; }).join('') : emptyState('Ainda não há membros na equipa', 'Adiciona o primeiro membro abaixo.')) +
       '<form id="form-team" class="mt"><label>Nome<input name="name" required></label><label>E-mail<input type="email" name="email" required></label><label>Função<input name="role" placeholder="Ex.: Comercial"></label><button class="btn" type="submit">Adicionar membro</button></form></div>';
     $('#form-company-client').addEventListener('submit', async function (e) {
@@ -1775,12 +1981,24 @@
     $('#btn-logout').addEventListener('click', logout);
     var backBtn = $('#btn-back-owner');
     if (backBtn) backBtn.addEventListener('click', backToOwner);
-    $('#sidebar-toggle').addEventListener('click', function () {
-      var sb = $('#sidebar'); var open = sb.classList.toggle('open');
-      $('#sidebar-backdrop').hidden = !open;
-    });
+    bindTopbar();
     $('#sidebar-backdrop').addEventListener('click', closeSidebarMobile);
     window.addEventListener('hashchange', route);
+    // Navegação robusta: os links do menu são âncoras normais e o hashchange
+    // trata da rota, mas se o clique for na aba já ativa (mesmo hash, sem
+    // hashchange) ou o hashchange não disparar (janela embebida), a rota
+    // corre na mesma por aqui. O guarda lastRoutedHash evita render duplo.
+    document.addEventListener('click', function (e) {
+      if (!session.token) return;
+      var t = e.target;
+      var a = (t && t.closest) ? t.closest('a[href^="#/"]') : null;
+      if (!a) return;
+      var h = a.getAttribute('href');
+      if ((location.hash || '') === h) { e.preventDefault(); route(); return; }
+      setTimeout(function () {
+        if (session.token && (location.hash || '') === h && lastRoutedHash !== h) route();
+      }, 200);
+    });
   }
 
   async function init() {
