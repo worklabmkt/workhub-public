@@ -435,3 +435,26 @@ tbody tr:hover{background:var(--surface-soft)}
   h1{font-size:22px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none !important}}
+
+/* Etapa 01.3 — Operação (departamentos/projetos/tarefas) */
+.ops-tabs{display:flex;flex-wrap:wrap;gap:8px}
+.ops-filters{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.ops-row{cursor:pointer}.ops-row:hover{border-color:var(--gold)}
+.ops-overdue{color:#b3372e}
+.ops-progress{height:8px;background:var(--surface-soft);border:1px solid var(--border);border-radius:99px;overflow:hidden;margin:8px 0}
+.ops-progress i{display:block;height:100%;background:var(--gold)}
+.ops-calendar{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+@media(max-width:860px){.ops-filters{grid-template-columns:1fr}}
+
+/* Etapa 01.4 — Minha Rotina e notificações (compacto, identidade atual) */
+#routine-notifications .list-item{align-items:flex-start;gap:10px}
+.bell-dot{min-width:8px}
+@media(max-width:860px){.inline-form label{min-width:140px}}
+
+/* Etapa 01.5 — WorkLab AI Studio (fundação): dourado fosco pontual,
+   componentes compactos, sem neon/degradês. */
+.ai-badge{display:inline-block;padding:2px 8px;border:1px solid var(--border,#e5e7eb);border-radius:999px;font-size:11px;color:#747780;vertical-align:middle}
+.ai-badge.ai-fundacao{color:#8a6d3b;border-color:#d8c49a;background:#faf6ec}
+.ai-badge.ai-desativado{color:#747780;background:#f7f8fa}
+.ai-agent-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+@media (max-width:720px){.ai-agent-head{flex-wrap:wrap}}
