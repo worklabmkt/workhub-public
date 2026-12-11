@@ -245,6 +245,7 @@
   };
   var ownerFinanceTab = 'entries'; // 'entries' | 'contracts'
   var metaRefreshTimer = null; // auto-refresh do relatório Meta Ads (60 s)
+  var waRefreshTimer = null; // auto-refresh da lista de conversas do WhatsApp (30 s)
   function route() {
     if (!session.token) { showLogin(); return; }
     var hash = location.hash || defaultHash();
@@ -258,6 +259,7 @@
     nav.forEach(function (item) { if (item.hash === hash) found = item; });
     if (!found) { location.hash = defaultHash(); return; }
     if (metaRefreshTimer) { clearInterval(metaRefreshTimer); metaRefreshTimer = null; }
+    if (waRefreshTimer) { clearInterval(waRefreshTimer); waRefreshTimer = null; }
     setActiveNav(found.view);
     closeSidebarMobile();
     var viewEl = $('#view');
@@ -1359,28 +1361,186 @@
 
   /* ---------- WhatsApp ---------- */
   async function renderWhatsApp(viewEl) {
+    if (waRefreshTimer) { clearInterval(waRefreshTimer); waRefreshTimer = null; }
+    var hashQuery = (location.hash.split('?')[1] || '');
+    var waResult = new URLSearchParams(hashQuery).get('wa');
+    var resultNote = '';
+    if (waResult === 'connected') resultNote = '<p class="ok-text">WhatsApp ligado ao Facebook. Agora escolhe a conta do WhatsApp Business e o número abaixo.</p>';
+    else if (waResult === 'denied') resultNote = '<p class="error-text">A ligação ao Facebook foi cancelada. Podes tentar outra vez.</p>';
+    else if (waResult === 'expired') resultNote = '<p class="error-text">A ligação expirou antes de terminar. Clica outra vez em "Conectar com o WhatsApp".</p>';
+    else if (waResult === 'error') resultNote = '<p class="error-text">Não foi possível ligar ao Facebook. Verifica a app do Meta e tenta outra vez.</p>';
+    else if (waResult === 'not_configured') resultNote = '<p class="error-text">A app do Meta ainda não está configurada pela Worklab. Fala com a Worklab.</p>';
+    var settingsRes = await get('/api/crm/whatsapp/settings').catch(function () { return {}; });
+    var s = (settingsRes && (settingsRes.settings || settingsRes)) || {};
+    var configured = settingsRes && settingsRes.configured !== false;
+    var status = String(s.status || 'link_only');
+    var connected = status === 'connected';
+    var tokenSaved = Boolean(s.token_saved);
     var convs = await get('/api/crm/whatsapp/conversations').catch(function () { return []; });
     var convList = Array.isArray(convs) ? convs : (convs.conversations || []);
     var replies = await get('/api/crm/whatsapp/quick-replies').catch(function () { return []; });
     var replyList = Array.isArray(replies) ? replies : (replies.quick_replies || replies.replies || []);
-    var settings = await get('/api/crm/whatsapp/settings').catch(function () { return null; });
-    var s = (settings && (settings.settings || settings)) || {};
-    var official = s.status && String(s.status).toLowerCase() !== 'em preparação' && String(s.status).toLowerCase() !== 'em preparacao' && s.status !== 'none' && s.status !== 'not_connected' && s.status !== 'link_only';
-    viewEl.innerHTML = viewHead('WhatsApp', 'Conversas ligadas aos leads, histórico e respostas rápidas. O envio oficial dentro do CRM ainda não está ativo.') +
-      '<div class="grid grid-2"><div class="card"><h3>Conversas</h3>' +
-      (convList.length ? convList.map(function (c) { return '<div class="list-item"><span><strong>' + esc(c.contact_name || c.lead_name || c.name || c.phone || 'Conversa') + '</strong><br><span class="small muted">' + esc(c.phone || '') + ' · ' + fmtDateTime(c.created_at || c.updated_at) + '</span></span><button class="btn btn-sm" data-conv="' + esc(c.id) + '">Ver</button></div>'; }).join('') : emptyState('Ainda não há conversas', 'As conversas do WhatsApp ligadas aos leads vão aparecer aqui.')) +
-      '<form id="form-conv" class="mt"><label>Nova conversa — telefone ou nome do lead<input name="phone" required placeholder="+351 …"></label><button class="btn" type="submit">Criar conversa</button></form></div>' +
-      '<div><div class="card"><h3>Respostas rápidas</h3><div id="replies-list">' +
-      (replyList.length ? replyList.map(function (r) { return '<div class="list-item"><span><strong>' + esc(r.title || r.shortcut || '') + '</strong><br><span class="small muted">' + esc(r.body || r.text || r.message || '') + '</span></span><button class="btn btn-sm btn-danger" data-del-reply="' + esc(r.id) + '">Eliminar</button></div>'; }).join('') : emptyState('Ainda não há respostas rápidas', 'Cria a primeira resposta rápida abaixo.')) + '</div>' +
-      '<form id="form-reply" class="mt"><label>Título<input name="title" required></label><label>Texto<textarea name="text" rows="2" required></textarea></label><button class="btn" type="submit">Guardar resposta rápida</button></form></div>' +
-      '<div class="card mt"><h3>Definições</h3>' +
-      (official ? '<p>Estado: <span class="badge badge-green">' + esc(s.status) + '</span></p>' : '<p class="prep-note"><strong>Em preparação.</strong> O envio oficial de mensagens dentro do CRM (WhatsApp Business Platform) ainda não está ligado. Por agora, usa o botão “Enviar pelo WhatsApp”, que abre a conversa na aplicação do WhatsApp.</p>') +
-      '<form id="form-wa-settings"><label>Telefone<input name="phone" value="' + esc(s.phone_number || s.phone || '') + '" placeholder="+55 …"></label>' +
+    var templates = [];
+    if (connected) {
+      var tRes = await get('/api/crm/whatsapp/templates').catch(function () { return {}; });
+      templates = (tRes && tRes.templates) || [];
+    }
+    var statusLabel = { link_only: 'Só link (wa.me)', token_saved: 'Ligado ao Facebook — falta o número', pending_verification: 'Número por verificar', code_sent: 'Código enviado no WhatsApp', connected: 'Ligado', disconnected: 'Desligado' }[status] || status;
+    var statusBadge = connected ? 'badge-green' : (status === 'code_sent' || status === 'pending_verification' ? 'badge-gold' : 'badge-grey');
+
+    function convListHtml(list) {
+      if (!list.length) return emptyState('Ainda não há conversas', 'As mensagens novas do WhatsApp vão aparecer aqui depois da ligação. As conversas antigas não aparecem: o Meta só entrega as mensagens novas, depois da ligação.');
+      return list.map(function (c) {
+        var unread = Number(c.unread_count || 0) > 0 ? '<span class="nav-badge">' + esc(c.unread_count) + '</span> ' : '';
+        var win = c.window_open ? '<span class="badge badge-green">Janela aberta</span>' : '<span class="badge badge-grey">Janela fechada</span>';
+        return '<div class="list-item"><span>' + unread + '<strong>' + esc(c.contact_name || c.lead_name || c.name || c.phone || 'Conversa') + '</strong><br><span class="small muted">' + esc(c.phone || '') + ' · ' + fmtDateTime(c.last_message_at || c.created_at || c.updated_at) + '</span><br><span class="small">' + esc(c.last_message || '') + '</span> ' + win + '</span><button class="btn btn-sm" data-conv="' + esc(c.id) + '">Ver</button></div>';
+      }).join('');
+    }
+
+    var connectHtml = '';
+    if (!configured) {
+      connectHtml = '<p class="error-text">A app do Meta ainda não está configurada pela Worklab. Fala com a Worklab.</p>';
+    } else if (!tokenSaved) {
+      connectHtml = '<p class="small muted">Faz login com o Facebook da empresa e aprova as permissões do WhatsApp Business. O WorkHub nunca vê nem guarda a tua senha do Facebook.</p>' +
+        '<button class="btn btn-facebook" id="btn-wa-connect" type="button">Conectar com o WhatsApp</button>';
+    } else if (!connected && (status === 'token_saved' || status === 'disconnected' || status === 'link_only')) {
+      connectHtml = '<p><span class="badge badge-green">Facebook ligado</span></p>' +
+        '<p class="small muted">Escolhe a conta do WhatsApp Business e o número que queres ligar ao CRM.</p>' +
+        '<form id="form-wa-select"><label>Conta do WhatsApp Business<select name="waba_id" id="sel-waba"><option value="">A carregar…</option></select></label>' +
+        '<label>Número<select name="phone_number_id" id="sel-wa-number"><option value="">Escolhe primeiro a conta</option></select></label>' +
+        '<button class="btn btn-gold" type="submit">Guardar número</button> <span id="wa-select-status" class="small muted"></span></form>';
+    } else if (connected) {
+      connectHtml = '<p><span class="badge badge-green">Ligado</span> ' + esc(s.display_name || s.phone_number || '') + '</p>' +
+        (s.verified_at ? '<p class="small muted">Número verificado em: ' + fmtDateTime(s.verified_at) + '</p>' : '') +
+        '<button class="btn btn-outline" id="btn-wa-diagnose" type="button">Testar ligação</button> ' +
+        '<button class="btn btn-outline" id="btn-wa-disconnect" type="button">Desligar o WhatsApp</button>' +
+        '<div id="wa-diagnose-result" class="mt"></div>';
+    } else {
+      // pending_verification ou code_sent: pedir / verificar o código.
+      connectHtml = '<p><span class="badge badge-gold">' + esc(statusLabel) + '</span> ' + esc(s.display_name || s.phone_number || '') + '</p>' +
+        '<p class="small muted">O código de verificação chega <strong>numa mensagem de WhatsApp</strong> para o número ' + esc(s.phone_number || '') + ' — <strong>não chega por SMS</strong>. Abre o WhatsApp nesse número e copia o código de 6 dígitos.</p>' +
+        '<button class="btn btn-gold" id="btn-wa-code" type="button">Pedir código no WhatsApp</button> <span id="wa-code-status" class="small muted"></span>' +
+        '<form id="form-wa-code" class="mt"><label>Código de 6 dígitos (chegou no WhatsApp)<input name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456"></label>' +
+        '<button class="btn btn-gold" type="submit">Verificar código</button></form>' +
+        '<p class="small muted">O código expirou ou não chegou? Clica outra vez em "Pedir código no WhatsApp" para receber um novo.</p>';
+    }
+    if (connected) {
+      connectHtml += '<p class="small muted mt">As mensagens novas chegam aqui em tempo real. As conversas antigas não aparecem: o Meta só entrega as mensagens novas, depois da ligação.</p>';
+    }
+
+    viewEl.innerHTML = viewHead('WhatsApp', 'Liga o WhatsApp Business, vê as conversas novas e responde direto no CRM.') + resultNote +
+      '<p class="prep-note"><strong>Como funciona:</strong> ligas o número com o código que chega <strong>no WhatsApp</strong> (não por SMS). Depois, as mensagens novas aparecem aqui e respondes direto no CRM. <strong>Regra do Meta:</strong> a resposta livre só é possível nas 24 horas a seguir à última mensagem do cliente; fora desse prazo, só com um modelo aprovado — ou abres a conversa no WhatsApp normal, no telemóvel, onde não há esta regra.</p>' +
+      '<div class="grid grid-2"><div class="card"><h3>Ligação do WhatsApp</h3>' +
+      '<p>Estado: <span class="badge ' + statusBadge + '">' + esc(statusLabel) + '</span></p>' + connectHtml +
+      '<details class="mt"><summary class="small">Ligação manual (só se o login pelo Facebook falhar)</summary>' +
+      '<form id="form-wa-settings" class="mt"><label>Telefone<input name="phone" value="' + esc(s.phone_number || s.phone || '') + '" placeholder="+55 …"></label>' +
       '<label>ID da conta WhatsApp Business (WABA)<input name="waba_id" value="' + esc(s.waba_id || '') + '"></label>' +
       '<label>ID do número de telefone<input name="phone_number_id" value="' + esc(s.phone_number_id || s.phone_id || '') + '"></label>' +
-      '<label>Estado<input name="status" value="' + esc(s.status || 'Em preparação') + '"></label>' +
-      '<button class="btn btn-gold" type="submit">Guardar definições</button></form></div></div></div>' +
+      '<label>Token de utilizador do sistema (opcional)<input type="password" name="system_user_token" placeholder="Só se a Worklab te pedir para colar aqui"></label>' +
+      '<button class="btn" type="submit">Guardar definições</button></form></details></div>' +
+      '<div><div class="card"><h3>Conversas</h3><button class="btn btn-sm" id="btn-wa-refresh" type="button">Atualizar</button><div id="wa-conv-list" class="mt">' + convListHtml(convList) + '</div>' +
+      '<form id="form-conv" class="mt"><label>Nova conversa — telefone ou nome do lead<input name="phone" required placeholder="+55 …"></label><button class="btn" type="submit">Criar conversa</button></form></div>' +
+      '<div class="card mt"><h3>Respostas rápidas</h3><div id="replies-list">' +
+      (replyList.length ? replyList.map(function (r) { return '<div class="list-item"><span><strong>' + esc(r.title || r.shortcut || '') + '</strong><br><span class="small muted">' + esc(r.body || r.text || r.message || '') + '</span></span><button class="btn btn-sm btn-danger" data-del-reply="' + esc(r.id) + '">Eliminar</button></div>'; }).join('') : emptyState('Ainda não há respostas rápidas', 'Cria a primeira resposta rápida abaixo.')) + '</div>' +
+      '<form id="form-reply" class="mt"><label>Título<input name="title" required></label><label>Texto<textarea name="text" rows="2" required></textarea></label><button class="btn" type="submit">Guardar resposta rápida</button></form></div></div></div>' +
       '<div class="card mt" id="conv-detail">' + emptyState('Escolhe uma conversa', 'O histórico de mensagens aparece aqui.') + '</div>';
+
+    // Atualiza só a lista de conversas a cada 30 s (as mensagens novas
+    // chegam pelo webhook; a conversa aberta não é interrompida).
+    waRefreshTimer = setInterval(async function () {
+      try {
+        var fresh = await get('/api/crm/whatsapp/conversations');
+        var list = Array.isArray(fresh) ? fresh : (fresh.conversations || []);
+        var box = $('#wa-conv-list');
+        if (box) box.innerHTML = convListHtml(list);
+      } catch (e) { /* fica a lista que já está no ecrã */ }
+    }, 30000);
+
+    var btnConnect = $('#btn-wa-connect');
+    if (btnConnect) btnConnect.addEventListener('click', async function () {
+      btnConnect.disabled = true; btnConnect.textContent = 'A abrir o Facebook…';
+      try {
+        var r = await post('/api/crm/whatsapp/oauth/start', {});
+        if (r && r.url) window.location.href = r.url;
+      } catch (err) { showError(err.message); btnConnect.disabled = false; btnConnect.textContent = 'Conectar com o WhatsApp'; }
+    });
+    var btnCode = $('#btn-wa-code');
+    if (btnCode) btnCode.addEventListener('click', async function () {
+      btnCode.disabled = true; btnCode.textContent = 'A pedir o código…';
+      try {
+        var r = await post('/api/crm/whatsapp/request-code', {});
+        $('#wa-code-status').textContent = (r && r.message) || 'Código pedido. Vê o WhatsApp nesse número — não chega por SMS.';
+        toast('Código enviado no WhatsApp.');
+      } catch (err) { showError(err.message); }
+      btnCode.disabled = false; btnCode.textContent = 'Pedir código no WhatsApp';
+    });
+    var formCode = $('#form-wa-code');
+    if (formCode) formCode.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var v = formValues(e.target);
+      try {
+        var r = await post('/api/crm/whatsapp/verify-code', { code: v.code });
+        toast((r && r.message) || 'Número verificado. WhatsApp ligado.');
+        route();
+      } catch (err) { showError(err.message); }
+    });
+    var btnDiagnose = $('#btn-wa-diagnose');
+    if (btnDiagnose) btnDiagnose.addEventListener('click', async function () {
+      var box = $('#wa-diagnose-result'); box.innerHTML = loadingHtml('A testar a ligação…');
+      try {
+        var r = await get('/api/crm/whatsapp/diagnose');
+        var steps = (r && r.steps) || [];
+        box.innerHTML = steps.length ? steps.map(function (st) {
+          return '<div class="list-item"><span>' + (st.ok ? '✅' : '❌') + ' <strong>' + esc(st.label) + '</strong><br><span class="small muted">' + esc(st.detail || '') + '</span></span></div>';
+        }).join('') : '<p class="small muted">Sem resultado.</p>';
+      } catch (err) { box.innerHTML = '<p class="error-text">' + esc(err.message) + '</p>'; }
+    });
+    var btnDisconnect = $('#btn-wa-disconnect');
+    if (btnDisconnect) btnDisconnect.addEventListener('click', async function () {
+      if (!btnDisconnect.dataset.armed) {
+        btnDisconnect.dataset.armed = '1'; btnDisconnect.dataset.origText = btnDisconnect.textContent;
+        btnDisconnect.textContent = 'Clica outra vez para confirmar';
+        setTimeout(function () { delete btnDisconnect.dataset.armed; btnDisconnect.textContent = btnDisconnect.dataset.origText || 'Desligar o WhatsApp'; }, 4000);
+        return;
+      }
+      try { await post('/api/crm/whatsapp/disconnect', {}); toast('WhatsApp desligado.'); route(); }
+      catch (err) { showError(err.message); }
+    });
+    var selWaba = $('#sel-waba');
+    if (selWaba) {
+      var wabaData = [];
+      try {
+        var w = await get('/api/crm/whatsapp/wabas');
+        wabaData = (w && w.wabas) || [];
+      } catch (err) { selWaba.innerHTML = '<option value="">' + esc(err.message) + '</option>'; }
+      selWaba.innerHTML = '<option value="">Escolhe a conta</option>' + wabaData.map(function (a) { return '<option value="' + esc(a.id) + '">' + esc((a.name || a.id) + (a.business_name ? ' · ' + a.business_name : '')) + '</option>'; }).join('');
+      if (s.waba_id) selWaba.value = s.waba_id;
+      var selNum = $('#sel-wa-number');
+      var fillNumbers = function () {
+        var a = wabaData.find(function (x) { return String(x.id) === String(selWaba.value); });
+        var nums = (a && a.phone_numbers) || [];
+        selNum.innerHTML = nums.length ? '<option value="">Escolhe o número</option>' + nums.map(function (n) { return '<option value="' + esc(n.id) + '" data-phone="' + esc(n.display_phone_number || '') + '" data-name="' + esc(n.verified_name || '') + '">' + esc((n.display_phone_number || n.id) + (n.code_verification_status ? ' · ' + n.code_verification_status : '')) + '</option>'; }).join('') : '<option value="">Esta conta não tem números</option>';
+        if (s.phone_number_id) selNum.value = s.phone_number_id;
+      };
+      selWaba.addEventListener('change', fillNumbers);
+      fillNumbers();
+      var formSelect = $('#form-wa-select');
+      if (formSelect) formSelect.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var v = formValues(e.target);
+        var opt = selNum.options[selNum.selectedIndex];
+        try {
+          var r = await post('/api/crm/whatsapp/select', {
+            waba_id: v.waba_id, phone_number_id: v.phone_number_id,
+            phone_number: opt ? opt.dataset.phone : null, display_name: opt ? opt.dataset.name : null,
+          });
+          if (r && r.webhook_error) showError(r.webhook_error);
+          if (r && r.verified) { toast('Número já verificado. WhatsApp ligado.'); }
+          else { toast('Número guardado. Agora pede o código no WhatsApp.'); }
+          route();
+        } catch (err) { showError(err.message); }
+      });
+    }
     $('#form-conv').addEventListener('submit', async function (e) {
       e.preventDefault();
       try { await post('/api/crm/whatsapp/conversations', formValues(e.target)); toast('Conversa criada.'); route(); } catch (err) { showError(err.message); }
@@ -1393,8 +1553,9 @@
     $('#form-wa-settings').addEventListener('submit', async function (e) {
       e.preventDefault();
       var v = formValues(e.target);
-      try { await put('/api/crm/whatsapp/settings', { phone_number: v.phone || null, waba_id: v.waba_id || null, phone_number_id: v.phone_number_id || null, status: v.status || 'link_only' }); toast('Definições guardadas.'); route(); } catch (err) { showError(err.message); }
+      try { await put('/api/crm/whatsapp/settings', { phone_number: v.phone || null, waba_id: v.waba_id || null, phone_number_id: v.phone_number_id || null, system_user_token: v.system_user_token || null }); toast('Definições guardadas.'); route(); } catch (err) { showError(err.message); }
     });
+    $('#btn-wa-refresh').addEventListener('click', function () { route(); });
     $all('[data-del-reply]', viewEl).forEach(function (b) {
       b.addEventListener('click', async function () {
         try { await del('/api/crm/whatsapp/quick-replies/' + encodeURIComponent(b.dataset.delReply)); toast('Resposta rápida eliminada.'); route(); }
@@ -1407,21 +1568,42 @@
     async function loadConversation(id) {
       var box = $('#conv-detail'); box.innerHTML = loadingHtml('A carregar a conversa…');
       try {
-        var msgs = await get('/api/crm/whatsapp/conversations/' + encodeURIComponent(id) + '/messages');
-        var list = Array.isArray(msgs) ? msgs : (msgs.messages || []);
+        var res = await get('/api/crm/whatsapp/conversations/' + encodeURIComponent(id) + '/messages');
+        var list = Array.isArray(res) ? res : (res.messages || []);
+        var windowOpen = res && res.window_open;
+        var windowUntil = res && res.window_until;
         var conv = convList.find(function (c) { return String(c.id) === String(id); });
         var phone = conv ? (conv.phone || conv.contact || '') : '';
-        box.innerHTML = '<h3>' + esc(conv ? (conv.lead_name || conv.name || 'Conversa') : 'Conversa') + '</h3>' +
-          (list.length ? list.map(function (m) { return '<div class="list-item"><span>' + esc(m.text || m.body || m.message || '') + '</span><span class="small muted">' + fmtDateTime(m.created_at) + '</span></div>'; }).join('') : emptyState('Ainda não há mensagens nesta conversa', 'O histórico aparece aqui quando houver mensagens.')) +
-          (phone ? '<div class="actions mt"><a class="btn btn-gold" target="_blank" rel="noopener" href="https://wa.me/' + phoneDigits(phone) + '">Enviar pelo WhatsApp</a></div>' : '') +
-          '<form id="form-msg" class="mt"><label>Registar mensagem no histórico<input name="text" required placeholder="Texto da mensagem enviada ou recebida"></label><button class="btn" type="submit">Registar mensagem</button></form>' +
-          '<p class="small muted">Este registo guarda a mensagem no histórico do CRM. Para enviar, usa o botão “Enviar pelo WhatsApp”, que abre a aplicação.</p>';
-        $('#form-msg').addEventListener('submit', async function (e) {
-          e.preventDefault();
-          var v = formValues(e.target);
-          try { await post('/api/crm/whatsapp/conversations/' + encodeURIComponent(id) + '/messages', { body: v.text, direction: 'out' }); toast('Mensagem registada.'); loadConversation(id); }
-          catch (err) { showError(err.message); }
-        });
+        var statusLabel = { sent: 'Enviada', delivered: 'Entregue', read: 'Lida', received: 'Recebida' };
+        box.innerHTML = '<h3>' + esc(conv ? (conv.contact_name || conv.lead_name || conv.name || conv.phone || 'Conversa') : 'Conversa') + '</h3>' +
+          (windowOpen ? '<p><span class="badge badge-green">Janela de 24 h aberta</span> <span class="small muted">Resposta livre até ' + fmtDateTime(windowUntil) + '</span></p>'
+            : '<p class="prep-note"><strong>Janela de 24 h fechada.</strong> A última mensagem do cliente foi há mais de 24 h: já não dá para enviar texto livre pelo CRM. Escolhe um modelo aprovado abaixo, ou abre a conversa no WhatsApp normal, no telemóvel, onde não há esta regra.</p>') +
+          (list.length ? list.map(function (m) {
+            var cls = m.direction === 'out' ? 'wa-msg-out' : 'wa-msg-in';
+            return '<div class="wa-msg ' + cls + '"><div>' + esc(m.text || m.body || m.message || '') + '</div><div class="small muted">' + fmtDateTime(m.created_at) + (m.direction === 'out' && m.status ? ' · ' + esc(statusLabel[m.status] || m.status) : '') + (m.template_name ? ' · Modelo: ' + esc(m.template_name) : '') + '</div></div>';
+          }).join('') : emptyState('Ainda não há mensagens nesta conversa', 'O histórico aparece aqui quando houver mensagens.')) +
+          (phone ? '<div class="actions mt"><a class="btn btn-gold" target="_blank" rel="noopener" href="https://wa.me/' + phoneDigits(phone) + '">Abrir no WhatsApp</a></div>' : '') +
+          (connected ? '<form id="form-msg" class="mt">' +
+            (windowOpen ? '' : '<label>Modelo aprovado (obrigatório fora da janela de 24 h)<select name="template_name"><option value="">Escolhe um modelo</option>' + templates.map(function (t) { return '<option value="' + esc(t.name) + '">' + esc(t.name + ' (' + (t.language || 'pt_BR') + ')') + '</option>'; }).join('') + '</select></label>') +
+            '<label>Mensagem<textarea name="text" rows="2" ' + (windowOpen ? 'required' : '') + ' placeholder="Escreve a resposta…"></textarea></label>' +
+            '<label>Resposta rápida<select name="quick"><option value="">—</option>' + replyList.map(function (r) { return '<option value="' + esc(r.body || r.text || '') + '">' + esc(r.title || '') + '</option>'; }).join('') + '</select></label>' +
+            '<button class="btn btn-gold" type="submit">Enviar pelo WhatsApp</button> <span class="small muted">Envia pelo CRM, sem sair daqui.</span></form>'
+            : '<p class="small muted">Liga o WhatsApp acima para responderes direto no CRM. Por agora, usa o botão "Abrir no WhatsApp".</p>');
+        var formMsg = $('#form-msg');
+        if (formMsg) {
+          var quickSel = formMsg.querySelector('select[name="quick"]');
+          var textArea = formMsg.querySelector('textarea[name="text"]');
+          if (quickSel) quickSel.addEventListener('change', function () { if (quickSel.value) textArea.value = quickSel.value; });
+          formMsg.addEventListener('submit', async function (e) {
+            e.preventDefault();
+            var v = formValues(e.target);
+            try {
+              await post('/api/crm/whatsapp/conversations/' + encodeURIComponent(id) + '/messages', { body: v.text || null, template_name: v.template_name || null });
+              toast('Mensagem enviada pelo WhatsApp.');
+              loadConversation(id);
+            } catch (err) { showError(err.message); }
+          });
+        }
       } catch (e) { box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
     }
   }
@@ -1618,3 +1800,4 @@
   }
   document.addEventListener('DOMContentLoaded', init);
 })();
+
