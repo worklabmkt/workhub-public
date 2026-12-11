@@ -1096,7 +1096,10 @@
     var oauth = (metaRes && metaRes.oauth) || {};
     var m = (metaRes && (metaRes.meta || metaRes)) || {};
     var syncLog = await get('/api/crm/meta/sync-log').catch(function () { return []; });
-    var logList = Array.isArray(syncLog) ? syncLog : (syncLog.log || syncLog.entries || []);
+    // O servidor devolve { ok: true, sync_log: [...] }: sem ler sync_log
+    // o registo ficava sempre vazio ("Ainda não há sincronizações
+    // registadas"), mesmo depois de sincronizações manuais.
+    var logList = Array.isArray(syncLog) ? syncLog : (syncLog.sync_log || syncLog.log || syncLog.entries || []);
     // Resultado do callback OAuth: #/crm/meta?meta=connected
     var hashQuery = (location.hash.split('?')[1] || '');
     var metaResult = new URLSearchParams(hashQuery).get('meta');
@@ -1134,16 +1137,17 @@
       '<div class="card"><h3>Relatório da campanha</h3>' +
       '<p class="small muted">Atualiza sozinho a cada 60 segundos enquanto estiveres nesta página.</p>' +
       '<button class="btn btn-gold" id="btn-meta-refresh" type="button">Atualizar agora</button> ' +
-      '<button class="btn btn-outline" id="btn-meta-sync" type="button">Sincronizar leads</button>' +
-      '<p id="sync-status" class="small muted"></p></div></div>' +
+      '<button class="btn btn-outline" id="btn-meta-sync" type="button">Sincronizar leads</button> ' +
+      '<button class="btn btn-outline" id="btn-meta-diagnose" type="button">Testar ligação</button>' +
+      '<p id="sync-status" class="small muted"></p><div id="diagnose-result" class="mt"></div></div></div>' +
       selectHtml +
       '<div id="meta-insights" class="mt">' + loadingHtml('A carregar o relatório…') + '</div>' +
       '<div class="card mt"><h3>Importar leads por CSV</h3><p class="small muted">Escolhe um ficheiro CSV exportado do Meta. O ficheiro é lido no navegador e as linhas são enviadas para o servidor. Colunas esperadas: nome, telefone, e-mail (e outras colunas do formulário).</p>' +
       '<label> Ficheiro CSV<input type="file" id="csv-file" accept=".csv,text/csv"></label>' +
       '<button class="btn" id="btn-import-csv" type="button">Importar CSV</button><p id="csv-status" class="small muted"></p></div>' +
-      '<div class="card mt"><h3>Registo de sincronizações</h3>' +
-      (logList.length ? '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Tipo</th><th>Recebidos</th><th>Importados</th><th>Duplicados</th></tr></thead><tbody>' +
-        logList.map(function (s) { return '<tr><td>' + fmtDateTime(s.created_at || s.date) + '</td><td>' + esc(s.kind || '—') + '</td><td>' + esc(s.received != null ? s.received : '—') + '</td><td>' + esc(s.imported != null ? s.imported : '—') + '</td><td>' + esc(s.duplicates != null ? s.duplicates : '—') + '</td></tr>'; }).join('') + '</tbody></table></div>'
+      '<div class="card mt" id="meta-sync-log"><h3>Registo de sincronizações</h3>' +
+      (logList.length ? '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Tipo</th><th>Recebidos</th><th>Importados</th><th>Duplicados</th><th>Inválidos</th><th>Nota</th></tr></thead><tbody>' +
+        logList.map(function (s) { return '<tr><td>' + fmtDateTime(s.created_at || s.date) + '</td><td>' + esc(s.kind || '—') + '</td><td>' + esc(s.received != null ? s.received : '—') + '</td><td>' + esc(s.imported != null ? s.imported : '—') + '</td><td>' + esc(s.duplicates != null ? s.duplicates : '—') + '</td><td>' + esc(s.invalid != null ? s.invalid : '—') + '</td><td class="small">' + esc(s.note || '') + '</td></tr>'; }).join('') + '</tbody></table></div>'
         : emptyState('Ainda não há sincronizações registadas', 'O registo aparece aqui quando houver uma sincronização.')) + '</div>';
     var insightsBox = $('#meta-insights');
     loadMetaInsights(insightsBox);
@@ -1167,10 +1171,46 @@
       try {
         var r = await post('/api/crm/meta/sync', {});
         var l = (r && r.leads) || {};
-        st.textContent = 'Sincronizado: ' + (l.imported || 0) + ' lead(s) novo(s), ' + (l.duplicates || 0) + ' duplicado(s).';
-        toast('Sincronização concluída.');
+        // Mostrar também recebidos/inválidos/outra campanha — sem isso, um
+        // "0 novos, 0 duplicados" não dizia se o Meta não devolveu leads,
+        // se foram todos de outra campanha ou se os campos não foram lidos.
+        st.textContent = 'Sincronizado: ' + (l.received != null ? l.received : '—') + ' recebido(s) do Meta · ' + (l.imported || 0) + ' novo(s) · ' + (l.duplicates || 0) + ' duplicado(s)' +
+          (l.invalid ? ' · ' + l.invalid + ' inválido(s) (sem nome/telefone/email reconhecíveis)' : '') +
+          (l.skipped_other_campaign ? ' · ' + l.skipped_other_campaign + ' de outra campanha' : '');
+        if (l.error) { showError(l.error); } else { toast('Sincronização concluída.'); }
         loadMetaInsights(insightsBox);
+        reloadSyncLog();
       } catch (e) { st.textContent = ''; showError(e.message); }
+    });
+    // Recarrega só o Registo de sincronizações, para a linha da
+    // sincronização aparecer sem recarregar a página toda.
+    async function reloadSyncLog() {
+      var card = $('#meta-sync-log'); if (!card) return;
+      try {
+        var sl = await get('/api/crm/meta/sync-log');
+        var list = Array.isArray(sl) ? sl : (sl.sync_log || sl.log || sl.entries || []);
+        card.innerHTML = '<h3>Registo de sincronizações</h3>' +
+          (list.length ? '<div class="table-wrap"><table><thead><tr><th>Data</th><th>Tipo</th><th>Recebidos</th><th>Importados</th><th>Duplicados</th><th>Inválidos</th><th>Nota</th></tr></thead><tbody>' +
+            list.map(function (s) { return '<tr><td>' + fmtDateTime(s.created_at || s.date) + '</td><td>' + esc(s.kind || '—') + '</td><td>' + esc(s.received != null ? s.received : '—') + '</td><td>' + esc(s.imported != null ? s.imported : '—') + '</td><td>' + esc(s.duplicates != null ? s.duplicates : '—') + '</td><td>' + esc(s.invalid != null ? s.invalid : '—') + '</td><td class="small">' + esc(s.note || '') + '</td></tr>'; }).join('') + '</tbody></table></div>'
+            : emptyState('Ainda não há sincronizações registadas', 'O registo aparece aqui quando houver uma sincronização.'));
+      } catch (e) { /* o registo fica como estava */ }
+    }
+    // "Testar ligação": verifica token, token da Página, subscrição da
+    // Página ao webhook e leitura dos leads do formulário, passo a passo.
+    var btnDiagnose = $('#btn-meta-diagnose');
+    if (btnDiagnose) btnDiagnose.addEventListener('click', async function () {
+      var box = $('#diagnose-result'); if (!box) return;
+      box.innerHTML = loadingHtml('A testar a ligação…');
+      try {
+        var d = await get('/api/crm/meta/oauth/diagnose');
+        var steps = d.steps || [];
+        box.innerHTML = steps.length
+          ? '<div class="table-wrap"><table><tbody>' + steps.map(function (s) {
+              return '<tr><td>' + (s.ok ? '✅' : '❌') + '</td><td><strong>' + esc(s.label) + '</strong><br><span class="small muted">' + esc(s.detail || '') + '</span></td></tr>';
+            }).join('') + '</tbody></table></div>' +
+            '<p class="small muted">Leads de teste da ferramenta do Meta nem sempre chegam pelo webhook nem aparecem na lista do formulário — o teste definitivo é um lead real de anúncio.</p>'
+          : '<p class="small muted">Sem resultado do diagnóstico.</p>';
+      } catch (e) { box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
     });
     // Escolha de conta / campanha / Página / formulário (só quando ligado),
     // por esta ordem. A campanha é carregada da conta escolhida.
@@ -1229,6 +1269,7 @@
             form_id: selForm.value, form_name: formOpt.textContent || '',
           });
           st.textContent = r.webhook_subscribed ? 'Ligado. Leads em tempo real ativos.' : 'Ligado. (O webhook em tempo real ainda não foi ativado — os leads chegam na sincronização.)';
+          if (r.webhook_error) showError('Webhook: ' + r.webhook_error);
           toast('Conta, campanha e formulário guardados.');
           loadMetaInsights(insightsBox);
         } catch (err) { st.textContent = ''; showError(err.message); }
