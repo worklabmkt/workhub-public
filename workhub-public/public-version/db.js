@@ -124,11 +124,18 @@ const COLUMNS = {
   whatsapp_conversations: {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', lead_id: 'TEXT',
     contact_name: 'TEXT', phone: 'TEXT', created_at: 'TEXT NOT NULL',
+    // Ligação oficial (Cloud API): id do WhatsApp do contacto, última
+    // mensagem do cliente (janela de 24 h do Meta), não lidas e atualização.
+    wa_id: 'TEXT', last_customer_message_at: 'TEXT',
+    updated_at: 'TEXT', unread_count: 'INTEGER NOT NULL DEFAULT 0',
   },
   whatsapp_messages: {
     id: 'TEXT PRIMARY KEY', conversation_id: 'TEXT NOT NULL',
     direction: "TEXT NOT NULL DEFAULT 'in'", body: 'TEXT NOT NULL',
     created_at: 'TEXT NOT NULL',
+    // Envio oficial: id da mensagem no Meta, estado (sent/delivered/read)
+    // e tipo (text ou template — modelo aprovado fora da janela de 24 h).
+    wa_message_id: 'TEXT', status: 'TEXT', kind: 'TEXT', template_name: 'TEXT',
   },
   whatsapp_quick_replies: {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', title: 'TEXT NOT NULL',
@@ -137,6 +144,11 @@ const COLUMNS = {
   whatsapp_settings: {
     company_id: 'TEXT PRIMARY KEY', phone_number: 'TEXT', waba_id: 'TEXT',
     phone_number_id: 'TEXT', status: 'TEXT',
+    // Ligação oficial (Cloud API): token de utilizador do sistema encriptado
+    // (AES-256-GCM, como os tokens do Meta — nunca devolvido ao frontend),
+    // nome do número e datas da verificação por WhatsApp (OTP via WhatsApp).
+    system_user_token_encrypted: 'TEXT', display_name: 'TEXT',
+    verified_at: 'TEXT', code_sent_at: 'TEXT',
   },
   internal_members: {
     id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', area: 'TEXT', role: 'TEXT',
@@ -181,7 +193,7 @@ const COLUMNS = {
 const TABLES = Object.keys(COLUMNS);
 const JSONB_COLS = new Set(['custom_fields', 'field_mapping', 'details']);
 const NUMERIC_COLS = new Set(['spend']);
-const INT_COLS = new Set(['impressions', 'clicks', 'leads_count', 'reach', 'received', 'imported', 'duplicates', 'invalid', 'value_cents', 'amount_cents', 'months']);
+const INT_COLS = new Set(['impressions', 'clicks', 'leads_count', 'reach', 'received', 'imported', 'duplicates', 'invalid', 'value_cents', 'amount_cents', 'months', 'unread_count']);
 const BOOL_COLS = new Set(['done', 'paid', 'active']);
 
 function nowIso() { return new Date().toISOString(); }
@@ -223,6 +235,19 @@ async function initPostgres() {
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "updated_at" TEXT');
   // Nota no registo de sincronizações (diagnóstico do webhook/sync).
   await pool.query('ALTER TABLE "meta_sync_log" ADD COLUMN IF NOT EXISTS "note" TEXT');
+  // Ligação oficial do WhatsApp (Cloud API) — colunas novas.
+  await pool.query('ALTER TABLE "whatsapp_settings" ADD COLUMN IF NOT EXISTS "system_user_token_encrypted" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_settings" ADD COLUMN IF NOT EXISTS "display_name" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_settings" ADD COLUMN IF NOT EXISTS "verified_at" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_settings" ADD COLUMN IF NOT EXISTS "code_sent_at" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_conversations" ADD COLUMN IF NOT EXISTS "wa_id" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_conversations" ADD COLUMN IF NOT EXISTS "last_customer_message_at" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_conversations" ADD COLUMN IF NOT EXISTS "updated_at" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_conversations" ADD COLUMN IF NOT EXISTS "unread_count" INTEGER NOT NULL DEFAULT 0');
+  await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "wa_message_id" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "status" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "kind" TEXT');
+  await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "template_name" TEXT');
 }
 
 function pgRow(table, row) {
