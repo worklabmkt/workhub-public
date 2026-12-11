@@ -54,7 +54,7 @@
   var TASK_LABEL = {}; TASK_STATUSES.forEach(function (s) { TASK_LABEL[s[0]] = s[1]; });
   var TEMPLATES = [['trafego', 'Onboarding — Tráfego pago'], ['social', 'Onboarding — Social media'], ['landing', 'Onboarding — Landing page'], ['audiovisual', 'Onboarding — Audiovisual']];
 
-  var session = { token: null, scope: null, company: null };
+  var session = { token: null, scope: null, company: null, user: null };
 
   /* ---------- Utilitários ---------- */
   function $(sel, root) { return (root || document).querySelector(sel); }
@@ -127,8 +127,8 @@
   function del(path) { return api(path, { method: 'DELETE' }); }
 
   /* ---------- Autenticação ---------- */
-  function saveToken(token, scope, company) {
-    session.token = token; session.scope = scope || null; session.company = company || null;
+  function saveToken(token, scope, company, user) {
+    session.token = token; session.scope = scope || null; session.company = company || null; session.user = user || null;
     try {
       localStorage.setItem('workhub_token', token);
       localStorage.setItem('workhub_scope', scope || '');
@@ -136,7 +136,7 @@
     } catch (e) { /* armazenamento indisponível: a sessão dura só nesta página */ }
   }
   function clearSession() {
-    session = { token: null, scope: null, company: null };
+    session = { token: null, scope: null, company: null, user: null };
     try {
       localStorage.removeItem('workhub_token'); localStorage.removeItem('workhub_scope'); localStorage.removeItem('workhub_company');
       localStorage.removeItem('workhub_owner_token'); localStorage.removeItem('workhub_impersonating');
@@ -190,6 +190,7 @@
       var me = await get('/api/auth/me');
       if (me && me.scope) session.scope = me.scope;
       if (me && me.company) session.company = me.company;
+      if (me && me.user) session.user = me.user;
       return true;
     } catch (e) { return false; }
   }
@@ -199,13 +200,40 @@
   }
 
   /* ---------- Navegação ---------- */
+  // Menu interno reorganizado (01.5): Gestão da agência / Marketing e
+  // inteligência / Administração — só itens reais, sem duplicados nem
+  // links para funcionalidades inexistentes (Banco de ideias, Produção de
+  // conteúdo e Calendário editorial vivem como "Em breve" no AI Studio).
   var OWNER_NAV = [
-    { section: 'Worklab' },
+    { section: 'Gestão da agência' },
     { hash: '#/owner', label: 'Painel', view: 'owner-dashboard', icon: '▦' },
-    { hash: '#/owner/empresas', label: 'Empresas', view: 'owner-companies', icon: '◎' },
+    { hash: '#/owner/rotina', label: 'Minha Rotina', view: 'internal-routine', icon: '◷' },
+    { hash: '#/owner/operacao', label: 'Central de Tarefas e Projetos', view: 'internal-projects', icon: '▤' },
+    { hash: '#/owner/empresas', label: 'Clientes', view: 'owner-companies', icon: '◎' },
+    { hash: '#/owner/colaboradores', label: 'Equipe', view: 'owner-team', icon: '◉' },
+    { hash: '#/owner/contratos', label: 'Contratos', view: 'owner-finance', icon: '▭' },
     { hash: '#/owner/financeiro', label: 'Financeiro', view: 'owner-finance', icon: '◐' },
-    { hash: '#/owner/contratos', label: 'Contratos', view: 'owner-finance', icon: '▭' }
+    { section: 'Marketing e inteligência' },
+    { hash: '#/owner/ai-studio', label: 'WorkLab AI Studio', view: 'internal-ai', icon: '◈' },
   ];
+  // Menu do colaborador: só módulos autorizados (o backend valida outra vez;
+  // esconder o menu nunca é a única proteção).
+  function internalNav() {
+    var perms = (session.user && (session.user.effective_permissions || session.user.permissions)) || [];
+    function can(m) { return perms.indexOf(m + ':read') >= 0 || perms.indexOf(m + ':write') >= 0; }
+    var nav = [{ section: 'Gestão da agência' }];
+    if (can('tarefas')) nav.push({ hash: '#/interno/rotina', label: 'Minha Rotina', view: 'internal-routine', icon: '◷' });
+    if (can('crm')) nav.push({ hash: '#/interno', label: 'Visão geral', view: 'internal-overview', icon: '▦' });
+    if (can('projetos') || can('tarefas')) nav.push({ hash: '#/interno/projetos', label: 'Central de Tarefas e Projetos', view: 'internal-projects', icon: '▤' });
+    if (can('clientes')) nav.push({ hash: '#/interno/clientes', label: 'Clientes', view: 'internal-companies', icon: '◎' });
+    if (can('contratos')) nav.push({ hash: '#/interno/contratos', label: 'Contratos', view: 'internal-contracts', icon: '▭' });
+    if (can('financeiro')) nav.push({ hash: '#/interno/financeiro', label: 'Financeiro', view: 'internal-finance', icon: '◐' });
+    if (can('relatorios')) nav.push({ hash: '#/interno/relatorios', label: 'Relatórios', view: 'internal-reports', icon: '▥' });
+    if (can('ai_studio')) { nav.push({ section: 'Marketing e inteligência' });
+      nav.push({ hash: '#/interno/ai-studio', label: 'WorkLab AI Studio', view: 'internal-ai', icon: '◈' }); }
+    if (!nav.some(function (i) { return i.hash; })) nav.push({ hash: '#/interno', label: 'Minha conta', view: 'internal-overview', icon: '○' });
+    return nav;
+  }
   // Menu do cliente: SÓ as opções do próprio CRM. Painel do dono, Empresas
   // e Contratos/Financeiro do dono nunca aparecem aqui — são exclusivos do
   // OWNER_NAV (login com PIN). "Projetos" não está no menu do cliente: são
@@ -229,8 +257,8 @@
     { hash: '#/crm/conta', label: 'Minha conta', view: 'account', icon: '○' }
   ];
   var agendaBadgeCount = 0;
-  function navForScope() { return session.scope === 'owner' ? OWNER_NAV : CLIENT_NAV; }
-  function defaultHash() { return session.scope === 'owner' ? '#/owner' : '#/crm'; }
+  function navForScope() { return session.scope === 'owner' ? OWNER_NAV : (session.scope === 'internal' ? internalNav() : CLIENT_NAV); }
+  function defaultHash() { return session.scope === 'owner' ? '#/owner' : (session.scope === 'internal' ? (internalNav().find(function(i){return i.hash;}) || {}).hash || '#/interno' : '#/crm'); }
 
   function showLogin() {
     $('#login-screen').hidden = false; $('#shell').hidden = true;
@@ -251,7 +279,9 @@
     }
     $('#sidebar-who').innerHTML = session.scope === 'owner'
       ? '<strong>Worklab</strong>Área do dono · gestão geral'
-      : '<strong>' + esc(session.company ? session.company.name : 'Cliente') + '</strong>CRM da empresa';
+      : (session.scope === 'internal'
+        ? '<strong>' + esc(session.user ? session.user.name : 'Colaborador') + '</strong>' + esc((session.user && session.user.department) || 'Equipa WorkLab')
+        : '<strong>' + esc(session.company ? session.company.name : 'Cliente') + '</strong>CRM da empresa');
     var backBtn = $('#btn-back-owner');
     if (backBtn) backBtn.hidden = !isImpersonating();
     try { $('#shell').classList.toggle('collapsed', localStorage.getItem('workhub_sidebar_collapsed') === '1'); } catch (e) {}
@@ -277,19 +307,18 @@
   function updateTopbar() {
     var nameEl = document.querySelector('#topbar-company .name');
     var isOwner = session.scope === 'owner';
-    var name = isOwner ? 'Worklab' : (session.company ? session.company.name : 'Cliente');
+    var name = isOwner ? 'Worklab' : (session.scope === 'internal' ? (session.user ? session.user.name : 'Colaborador') : (session.company ? session.company.name : 'Cliente'));
     if (nameEl) nameEl.textContent = name;
     var search = $('#topbar-search');
     if (search) search.placeholder = isOwner ? 'Pesquisar empresas…' : 'Pesquisar leads…';
     var pName = $('#topbar-profile-name'), pRole = $('#topbar-profile-role'), pAv = $('#topbar-avatar');
     if (pName) pName.textContent = name;
-    if (pRole) pRole.textContent = isOwner ? 'Área do dono' : 'CRM da empresa';
+    if (pRole) pRole.textContent = isOwner ? 'Área do dono' : (session.scope === 'internal' ? 'Equipa WorkLab' : 'CRM da empresa');
     if (pAv) pAv.textContent = initials(name);
     updateBellDot();
-    if (isOwner) {
-      get('/api/owner/overview').then(function (o) {
-        var pending = ((o && o.company_list) || []).filter(function (c) { return c.status === 'pending_approval'; }).length;
-        updateBellDot(pending);
+    if (isOwner || session.scope === 'internal') {
+      get('/api/internal/notifications?unread=true&limit=1').then(function (nr) {
+        updateBellDot(nr.unread || 0);
       }).catch(function () {});
     }
   }
@@ -306,11 +335,16 @@
     panel.innerHTML = '<div class="notif-head">Notificações</div><div class="notif-item">A carregar…</div>';
     panel.hidden = false; if (bell) bell.setAttribute('aria-expanded', 'true');
     try {
-      if (session.scope === 'owner') {
-        var o = await get('/api/owner/overview');
-        var pending = ((o && o.company_list) || []).filter(function (c) { return c.status === 'pending_approval'; });
-        panel.innerHTML = '<div class="notif-head">Notificações</div>' +
-          (pending.length ? pending.map(function (c) { return '<a class="notif-item" href="#/owner/empresas"><strong>' + esc(c.name) + '</strong><br><span class="small">Aguarda aprovação</span></a>'; }).join('') : '<div class="notif-item">Nada pendente.</div>');
+      if (session.scope === 'owner' || session.scope === 'internal') {
+        var nr = await get('/api/internal/notifications?unread=true&limit=10');
+        var nlist = nr.notifications || [];
+        updateBellDot(nr.unread || 0);
+        var routineHash = session.scope === 'owner' ? '#/owner/rotina' : '#/interno/rotina';
+        panel.innerHTML = '<div class="notif-head">Notificações internas (' + (nr.unread || 0) + ' não lidas)</div>' +
+          (nlist.length ? nlist.map(function (n) {
+            return '<a class="notif-item" href="' + routineHash + '"><strong>' + esc(n.title) + '</strong><br><span class="small">' + esc(fmtDateTime(n.created_at)) + '</span></a>';
+          }).join('') : '<div class="notif-item">Nada pendente.</div>') +
+          '<a class="notif-item" href="' + routineHash + '"><strong>Abrir Minha Rotina →</strong></a>';
       } else {
         var f = await get('/api/crm/followups');
         var list = Array.isArray(f) ? f : (f.followups || []);
@@ -376,7 +410,11 @@
   /* ---------- Router ---------- */
   var ROUTES = {
     'owner-dashboard': renderOwnerDashboard, 'owner-companies': renderOwnerCompanies,
-    'owner-finance': renderOwnerFinance,
+    'owner-finance': renderOwnerFinance, 'owner-team': renderOwnerTeam,
+    'internal-overview': renderInternalOverview, 'internal-companies': renderInternalCompanies,
+    'internal-projects': renderInternalProjects, 'internal-routine': renderRoutine, 'internal-finance': renderInternalFinance,
+    'internal-contracts': renderInternalContracts, 'internal-reports': renderInternalReports,
+    'internal-ai': renderInternalAi,
     'dashboard': renderDashboard, 'funnel': renderFunnel, 'leads': renderLeads,
     'agenda': renderAgenda, 'meta': renderMeta, 'reports': renderReports,
     'whatsapp': renderWhatsApp, 'company': renderCompany, 'projects': renderProjects,
@@ -1949,6 +1987,758 @@
     } catch (e) { box.innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; }
   }
 
+  /* ---------- Etapa 01.2: colaboradores internos ---------- */
+  var PERM_MODULE_LABELS = [['crm','CRM'],['comercial','Comercial'],['clientes','Clientes'],['projetos','Projetos'],['tarefas','Tarefas'],['financeiro','Financeiro'],['contratos','Contratos'],['meta_ads','Meta Ads'],['whatsapp','WhatsApp'],['relatorios','Relatórios'],['ai_studio','WorkLab AI Studio'],['configuracoes','Configurações administrativas']];
+  async function renderOwnerTeam(viewEl) {
+    var data = await get('/api/owner/internal-users');
+    var companiesRes = await get('/api/owner/companies').catch(function () { return { companies: [] }; });
+    var users = data.users || [], departments = data.departments || [], companies = companiesRes.companies || [];
+    function permCheckboxes(selected) {
+      return PERM_MODULE_LABELS.map(function (m) {
+        return '<div class="list-item"><span>' + esc(m[1]) + '</span><span>' +
+          ['read','write'].map(function (op) {
+            var key = m[0] + ':' + op;
+            return '<label style="display:inline-flex;gap:4px;margin-left:10px"><input type="checkbox" name="perm" value="' + key + '"' + (selected.indexOf(key) >= 0 ? ' checked' : '') + '> ' + (op === 'read' ? 'ver' : 'editar') + '</label>';
+          }).join('') + '</span></div>';
+      }).join('');
+    }
+    function companyCheckboxes(selected) {
+      return companies.length ? companies.map(function (c) {
+        return '<label style="display:block"><input type="checkbox" name="company" value="' + esc(c.id) + '"' + (selected.indexOf(c.id) >= 0 ? ' checked' : '') + '> ' + esc(c.name) + '</label>';
+      }).join('') : '<p class="muted small">Sem empresas cadastradas.</p>';
+    }
+    viewEl.innerHTML = viewHead('Colaboradores', 'Equipa interna da WorkLab: login individual, departamento, clientes vinculados e permissões por módulo. Financeiro, contratos e configurações só com autorização explícita.') +
+      '<div class="grid grid-2"><div class="card"><h3>Novo colaborador</h3><form id="form-internal-user">' +
+      '<label>Nome<input name="name" required></label>' +
+      '<label>E-mail<input name="email" type="email" required placeholder="nome@worklab.com.br"></label>' +
+      '<label>Senha inicial (mín. 8)<input name="password" type="password" required minlength="8"></label>' +
+      '<label>Departamento<select name="department"><option value="">— Sem departamento —</option>' + departments.map(function (d) { return '<option>' + esc(d) + '</option>'; }).join('') + '</select></label>' +
+      '<label>Papel-modelo<select name="role"><option value="colaborador">Colaborador</option><option value="comercial">Comercial</option><option value="marketing">Marketing</option><option value="gestor">Gestor</option></select></label>' +
+      '<h4>Permissões por módulo</h4><p class="form-hint">Se marcar permissões, elas substituem o papel-modelo. Sem marcar nada, vale o papel-modelo (sem financeiro/contratos).</p>' + permCheckboxes([]) +
+      '<h4>Clientes vinculados</h4>' + companyCheckboxes([]) +
+      '<button class="btn btn-gold mt" type="submit">Cadastrar colaborador</button></form></div>' +
+      '<div class="card"><h3>Equipa (' + users.length + ')</h3>' +
+      (users.length ? users.map(function (u) {
+        return '<div class="list-item"><span><strong>' + esc(u.name) + '</strong> ' + (u.active === false ? '<span class="badge">desativado</span>' : '<span class="badge">ativo</span>') +
+          '<br><span class="small muted">' + esc(u.email) + ' · ' + esc(u.department || 'sem departamento') + ' · ' + esc(u.role || '') + '</span>' +
+          '<br><span class="small muted">Permissões: ' + esc((u.effective_permissions || []).join(', ') || 'nenhuma') + '</span>' +
+          '<br><span class="small muted">Clientes vinculados: ' + ((u.company_ids || []).length) + (u.last_login_at ? ' · último acesso ' + fmtDateTime(u.last_login_at) : ' · ainda não entrou') + '</span></span>' +
+          '<span><button class="btn btn-sm" data-edit-user="' + esc(u.id) + '">Editar</button> ' +
+          '<button class="btn btn-sm btn-outline" data-toggle-user="' + esc(u.id) + '" data-active="' + (u.active === false ? '0' : '1') + '">' + (u.active === false ? 'Ativar' : 'Desativar') + '</button> ' +
+          '<button class="btn btn-sm btn-outline" data-history-user="' + esc(u.id) + '">Histórico</button></span></div>';
+      }).join('') : emptyState('Ainda não há colaboradores', 'Cadastra o primeiro colaborador no formulário ao lado.')) +
+      '<div id="user-history"></div></div></div>';
+    function collect(form) {
+      var v = formValues(form);
+      v.permissions = $all('input[name="perm"]:checked', form).map(function (i) { return i.value; });
+      v.company_ids = $all('input[name="company"]:checked', form).map(function (i) { return i.value; });
+      return v;
+    }
+    $('#form-internal-user').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/owner/internal-users', collect(e.target)); toast('Colaborador cadastrado.'); route(); }
+      catch (err) { showError(err.message); }
+    });
+    $all('[data-toggle-user]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        var act = b.dataset.active === '1' ? 'deactivate' : 'activate';
+        try { var r = await post('/api/owner/internal-users/' + encodeURIComponent(b.dataset.toggleUser) + '/' + act, {});
+          toast(act === 'deactivate' ? 'Colaborador desativado e sessões revogadas (' + (r.sessions_revoked || 0) + ').' : 'Colaborador ativado.'); route();
+        } catch (err) { showError(err.message); }
+      });
+    });
+    $all('[data-history-user]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try {
+          var r = await get('/api/owner/internal-users/' + encodeURIComponent(b.dataset.historyUser) + '/history');
+          $('#user-history').innerHTML = '<h4>Histórico de acessos e alterações</h4>' + ((r.history || []).length
+            ? r.history.map(function (h) { return '<div class="list-item"><span>' + esc(h.action) + '<br><span class="small muted">' + esc(h.actor || '') + ' · ' + esc(h.detail || '') + '</span></span><span class="small muted">' + fmtDateTime(h.created_at) + '</span></div>'; }).join('')
+            : '<p class="muted small">Sem registos ainda.</p>');
+        } catch (err) { showError(err.message); }
+      });
+    });
+    $all('[data-edit-user]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var u = users.find(function (x) { return String(x.id) === String(b.dataset.editUser); });
+        if (!u) return;
+        openModal('<h3>Editar colaborador</h3><form id="form-edit-user">' +
+          '<label>Nome<input name="name" required value="' + esc(u.name) + '"></label>' +
+          '<label>E-mail<input name="email" type="email" required value="' + esc(u.email) + '"></label>' +
+          '<label>Nova senha (opcional)<input name="password" type="password" minlength="8" placeholder="Deixar vazio para manter"></label>' +
+          '<label>Departamento<select name="department"><option value="">— Sem departamento —</option>' + departments.map(function (d) { return '<option' + (u.department === d ? ' selected' : '') + '>' + esc(d) + '</option>'; }).join('') + '</select></label>' +
+          '<label>Papel-modelo<select name="role">' + ['colaborador','comercial','marketing','gestor'].map(function (r) { return '<option value="' + r + '"' + (u.role === r ? ' selected' : '') + '>' + r + '</option>'; }).join('') + '</select></label>' +
+          '<h4>Permissões por módulo</h4>' + permCheckboxes(u.permissions || []) +
+          '<h4>Clientes vinculados</h4>' + companyCheckboxes(u.company_ids || []) +
+          '<button class="btn btn-gold mt" type="submit">Guardar</button></form>');
+        $('#form-edit-user').addEventListener('submit', async function (e) {
+          e.preventDefault(); var v = collect(e.target); if (!v.password) delete v.password;
+          try { await put('/api/owner/internal-users/' + encodeURIComponent(u.id), v); closeModal(); toast('Colaborador atualizado.'); route(); }
+          catch (err) { showError(err.message); }
+        });
+      });
+    });
+  }
+  async function renderInternalOverview(viewEl) {
+    var me = await get('/api/internal/me');
+    var user = me.user || session.user || {};
+    var body = '<div class="card"><h3>' + esc(user.name || 'Colaborador') + '</h3><p class="muted">' +
+      esc(user.email || '') + ' · ' + esc(user.department || 'sem departamento') + '</p>' +
+      '<p class="small muted">Módulos autorizados: ' + esc((user.effective_permissions || []).join(', ') || 'nenhum ainda — peça ao proprietário') + '</p></div>';
+    try {
+      var o = await get('/api/internal/overview');
+      body += '<div class="grid grid-3 mt">' + statCard('Clientes vinculados', o.companies, '') + statCard('Leads desses clientes', o.leads, '') + statCard('Projetos visíveis', o.projects, '') + '</div>';
+    } catch (e) { body += '<p class="muted mt">Sem permissão de CRM para ver o resumo.</p>'; }
+    viewEl.innerHTML = viewHead('Visão geral', 'Área do colaborador WorkLab — só módulos e clientes autorizados.') + body;
+  }
+  async function renderInternalCompanies(viewEl) {
+    var r = await get('/api/internal/companies');
+    var list = r.companies || [];
+    viewEl.innerHTML = viewHead('Clientes', 'Apenas clientes vinculados a si pelo proprietário.') +
+      (list.length ? '<div class="grid grid-2">' + list.map(function (c) { return companyCard(c, false); }).join('') + '</div>'
+        : emptyState('Nenhum cliente vinculado', 'O proprietário ainda não vinculou clientes ao seu acesso.'));
+  }
+  /* ---------- Etapa 01.3: Departamentos, Projetos e Central de Tarefas ---------- */
+  var OPS_TASK_STATUS = [['pendente','Pendente'],['planejada','Planejada'],['em_andamento','Em andamento'],['aguardando_informacoes','Aguardando informações'],['aguardando_execucao_humana','Aguardando execução humana'],['em_revisao','Em revisão'],['aguardando_aprovacao','Aguardando aprovação'],['aprovada','Aprovada'],['concluida','Concluída'],['cancelada','Cancelada']];
+  var OPS_PROJECT_STATUS = [['planejado','Planejado'],['em_andamento','Em andamento'],['pausado','Pausado'],['em_revisao','Em revisão'],['concluido','Concluído'],['cancelado','Cancelado']];
+  var OPS_PRIORITY = [['baixa','Baixa'],['normal','Normal'],['alta','Alta'],['urgente','Urgente']];
+  var opsState = { tab: 'tarefas', view: 'lista', group: '', filters: {} };
+  function opsOptions(list, selected, emptyLabel) {
+    return (emptyLabel ? '<option value="">' + esc(emptyLabel) + '</option>' : '') + list.map(function (o) {
+      var v = Array.isArray(o) ? o[0] : o.id, l = Array.isArray(o) ? o[1] : o.name;
+      return '<option value="' + esc(v) + '"' + (String(selected || '') === String(v) ? ' selected' : '') + '>' + esc(l) + '</option>';
+    }).join('');
+  }
+  function opsLabel(list, v) { var f = list.filter(function (o) { return o[0] === v; })[0]; return f ? f[1] : (v || '—'); }
+  async function renderInternalProjects(viewEl) {
+    var isOwner = session.scope === 'owner';
+    var data = await Promise.all([
+      get('/api/internal/departments?limit=100').catch(function () { return { departments: [] }; }),
+      get('/api/internal/projects?limit=200').catch(function () { return { projects: [] }; }),
+      get('/api/internal/templates?active=true').catch(function () { return { templates: [] }; }),
+      get('/api/internal/recurrences').catch(function () { return { recurrences: [] }; }),
+      get('/api/internal/routine-summary').catch(function () { return null; }),
+      get(isOwner ? '/api/owner/internal-users' : '/api/internal/team').catch(function () { return { users: [] }; }),
+      get(isOwner ? '/api/owner/companies' : '/api/internal/companies').catch(function () { return { companies: [] }; })
+    ]);
+    var departments = data[0].departments || [], projects = data[1].projects || [],
+        templates = data[2].templates || [], recurrences = data[3].recurrences || [],
+        summary = data[4], users = data[5].users || [], companies = data[6].companies || [];
+    var userName = function (id) { var u = users.filter(function (x) { return x.id === id; })[0]; return u ? u.name : (id === 'owner' ? 'Proprietário' : '—'); };
+    var companyName = function (id) { var c = companies.filter(function (x) { return x.id === id; })[0]; return c ? c.name : '—'; };
+    var deptName = function (id) { var d = departments.filter(function (x) { return x.id === id; })[0]; return d ? d.name : '—'; };
+
+    function taskCard(t) {
+      return '<div class="kanban-card" draggable="true" data-ops-task="' + esc(t.id) + '"><strong>' + esc(t.title) + '</strong>' +
+        '<span class="small">' + esc(opsLabel(OPS_PRIORITY, t.priority)) + ' · ' + esc(userName(t.assignee_id)) + '</span><br>' +
+        '<span class="small">' + (t.due_key ? 'Prazo ' + esc(t.due_key.split('-').reverse().join('/')) : 'Sem prazo') +
+        (t.is_overdue ? ' · <b class="ops-overdue">Atrasada ' + t.overdue_days + 'd</b>' : '') + '</span>' +
+        ((t.tags || []).length ? '<br><span class="small">' + t.tags.map(function (x) { return '#' + esc(x); }).join(' ') + '</span>' : '') + '</div>';
+    }
+    function taskRow(t) {
+      return '<div class="list-item ops-row" data-ops-task="' + esc(t.id) + '"><span><strong>' + esc(t.title) + '</strong><br>' +
+        '<span class="small muted">' + esc(deptName(t.department_id)) + ' · ' + esc(companyName(t.company_id)) + ' · ' + esc(userName(t.assignee_id)) +
+        (t.is_overdue ? ' · <b class="ops-overdue">Atrasada ' + t.overdue_days + 'd</b>' : '') + '</span></span>' +
+        '<span class="small">' + esc(opsLabel(OPS_TASK_STATUS, t.status)) + '<br>' + esc(opsLabel(OPS_PRIORITY, t.priority)) +
+        (t.due_key ? '<br>' + esc(t.due_key.split('-').reverse().join('/')) : '') + '</span></div>';
+    }
+    async function loadTasks() {
+      var qs = ['limit=200'];
+      Object.keys(opsState.filters).forEach(function (k) { if (opsState.filters[k]) qs.push(k + '=' + encodeURIComponent(opsState.filters[k])); });
+      if (opsState.group) qs.push('group_by=' + encodeURIComponent(opsState.group));
+      var r = await get('/api/internal/tasks?' + qs.join('&'));
+      var box = $('#ops-tasks'); if (!box) return;
+      if (r.groups) {
+        var names = { cliente: companyName, departamento: deptName, responsavel: userName,
+          projeto: function (id) { var p = projects.filter(function (x) { return x.id === id; })[0]; return p ? p.title : 'Sem projeto'; },
+          status: function (id) { return opsLabel(OPS_TASK_STATUS, id); } };
+        box.innerHTML = Object.keys(r.groups).map(function (k) {
+          return '<h3 class="mt">' + esc(k === 'sem_vinculo' ? 'Sem vínculo' : names[opsState.group](k)) + ' (' + r.groups[k].length + ')</h3>' + r.groups[k].map(taskRow).join('');
+        }).join('') || emptyState('Sem tarefas', 'Ajuste os filtros ou crie uma tarefa.');
+      } else if (opsState.view === 'kanban') {
+        box.innerHTML = '<div class="kanban">' + OPS_TASK_STATUS.map(function (st) {
+          var col = (r.tasks || []).filter(function (t) { return t.status === st[0]; });
+          return '<div class="kanban-col" data-ops-col="' + st[0] + '"><h3>' + esc(st[1]) + ' <span>' + col.length + '</span></h3>' + col.map(taskCard).join('') + '</div>';
+        }).join('') + '</div><p class="small muted">Arraste um cartão para mudar o status. Dependências e aprovações são validadas no servidor.</p>';
+        $all('[data-ops-task]', box).forEach(function (card) {
+          card.addEventListener('dragstart', function (e) { e.dataTransfer.setData('text/plain', card.dataset.opsTask); });
+        });
+        $all('[data-ops-col]', box).forEach(function (col) {
+          col.addEventListener('dragover', function (e) { e.preventDefault(); col.classList.add('drag-over'); });
+          col.addEventListener('dragleave', function () { col.classList.remove('drag-over'); });
+          col.addEventListener('drop', async function (e) {
+            e.preventDefault(); col.classList.remove('drag-over');
+            try { await post('/api/internal/tasks/' + encodeURIComponent(e.dataTransfer.getData('text/plain')) + '/status', { status: col.dataset.opsCol }); toast('Status atualizado.'); loadTasks(); }
+            catch (err) { showError(err.message); }
+          });
+        });
+      } else if (opsState.view === 'calendario') {
+        var byDay = {};
+        (r.tasks || []).forEach(function (t) { var k = t.due_key || 'sem-prazo'; (byDay[k] = byDay[k] || []).push(t); });
+        box.innerHTML = '<div class="ops-calendar">' + Object.keys(byDay).sort().map(function (k) {
+          return '<div class="card"><h3>' + esc(k === 'sem-prazo' ? 'Sem prazo' : k.split('-').reverse().join('/')) + '</h3>' + byDay[k].map(taskRow).join('') + '</div>';
+        }).join('') + '</div>' || emptyState('Sem tarefas', '');
+      } else {
+        box.innerHTML = (r.tasks || []).length ? r.tasks.map(taskRow).join('') : emptyState('Sem tarefas', 'Ajuste os filtros ou crie uma tarefa.');
+      }
+      $all('[data-ops-task]', box).forEach(function (el) {
+        el.addEventListener('click', function () { openOpsTask(el.dataset.opsTask); });
+      });
+    }
+    async function openOpsTask(taskId) {
+      var d = await get('/api/internal/tasks/' + encodeURIComponent(taskId));
+      var t = d.task;
+      openModal('<h3>' + esc(t.title) + '</h3><p class="small muted">' + esc(opsLabel(OPS_TASK_STATUS, t.status)) + ' · ' +
+        esc(opsLabel(OPS_PRIORITY, t.priority)) + ' · ' + esc(deptName(t.department_id)) + ' · ' + esc(companyName(t.company_id)) +
+        (t.is_overdue ? ' · <b class="ops-overdue">Atrasada</b>' : '') + '</p>' +
+        (t.description ? '<p>' + esc(t.description) + '</p>' : '') +
+        '<form id="ops-task-edit"><div class="form-row"><label>Status<select name="status">' + opsOptions(OPS_TASK_STATUS, t.status) + '</select></label>' +
+        '<label>Prioridade<select name="priority">' + opsOptions(OPS_PRIORITY, t.priority) + '</select></label></div>' +
+        '<div class="form-row"><label>Responsável<select name="assignee_id">' + opsOptions(users, t.assignee_id, 'Sem responsável') + '</select></label>' +
+        '<label>Prazo<input type="date" name="due_date" value="' + esc(t.due_key || '') + '"></label></div>' +
+        '<label>Resultado final<textarea name="result" rows="2">' + esc(t.result || '') + '</textarea></label>' +
+        '<label class="check"><input type="checkbox" name="requires_approval"' + (t.requires_approval ? ' checked' : '') + '> Exige aprovação</label>' +
+        '<button class="btn btn-gold" type="submit">Guardar</button></form>' +
+        (t.status === 'aguardando_aprovacao' ? '<div class="mt"><button class="btn" data-approval="approve">Aprovar</button> <button class="btn" data-approval="request_changes">Solicitar alterações</button> <button class="btn" data-approval="reject">Rejeitar</button></div>' : '') +
+        '<h4>Checklist</h4>' + ((d.checklist || []).map(function (i) {
+          return '<label class="check"><input type="checkbox" data-check="' + esc(i.id) + '"' + (i.done ? ' checked' : '') + '> ' + esc(i.title) + '</label>';
+        }).join('') || '<p class="small muted">Sem itens.</p>') +
+        '<form id="ops-check" class="inline-form"><label>Novo item<input name="title" required></label><button class="btn" type="submit">Adicionar</button></form>' +
+        '<h4>Subtarefas</h4>' + ((d.subtasks || []).map(taskRow).join('') || '<p class="small muted">Sem subtarefas.</p>') +
+        '<form id="ops-subtask" class="inline-form"><label>Nova subtarefa<input name="title" required></label><button class="btn" type="submit">Adicionar</button></form>' +
+        '<h4>Dependências</h4>' + ((d.dependencies || []).map(function (x) {
+          return '<div class="list-item"><span>Depende de: ' + esc(x.task ? x.task.title : x.depends_on_task_id) + '</span><button class="btn btn-sm" data-dep-del="' + esc(x.id) + '">Remover</button></div>';
+        }).join('') || '<p class="small muted">Sem dependências.</p>') +
+        '<form id="ops-dep" class="inline-form"><label>ID da tarefa da qual depende<input name="depends_on_task_id" required></label><button class="btn" type="submit">Vincular</button></form>' +
+        '<h4>Comentários internos</h4>' + ((d.comments || []).map(function (c) {
+          return '<div class="list-item"><span><strong>' + esc(c.author || '') + '</strong><br>' + esc(c.body) + '</span><span class="small muted">' + esc(fmtDateTime(c.created_at)) + '</span></div>';
+        }).join('') || '<p class="small muted">Sem comentários.</p>') +
+        '<form id="ops-comment" class="inline-form"><label>Comentário<input name="body" required></label><button class="btn" type="submit">Comentar</button></form>' +
+        '<h4>Anexos (link)</h4>' + ((d.attachments || []).map(function (a) {
+          return '<div class="list-item"><a href="' + esc(a.url || '#') + '" target="_blank" rel="noopener">' + esc(a.name) + '</a></div>';
+        }).join('') || '<p class="small muted">Sem anexos.</p>') +
+        '<form id="ops-attach" class="inline-form"><label>Nome<input name="name" required></label><label>URL<input name="url" type="url" required placeholder="https://…"></label><button class="btn" type="submit">Anexar</button></form>' +
+        '<h4>Histórico</h4>' + ((d.history || []).map(function (h) {
+          return '<div class="list-item"><span>' + esc(h.action) + '</span><span class="small muted">' + esc(fmtDateTime(h.created_at)) + '</span></div>';
+        }).join('') || '<p class="small muted">Sem histórico.</p>') +
+        '<div class="mt"><button class="btn" onclick="document.getElementById(\'modal-backdrop\').remove()">Fechar</button></div>');
+      var root = $('#modal-backdrop');
+      $('#ops-task-edit').addEventListener('submit', async function (e) {
+        e.preventDefault(); var v = formValues(e.target); v.requires_approval = e.target.requires_approval.checked;
+        try { await put('/api/internal/tasks/' + encodeURIComponent(taskId), v); toast('Tarefa atualizada.'); closeModal(); loadTasks(); }
+        catch (err) { showError(err.message); }
+      });
+      $all('[data-approval]', root).forEach(function (b) {
+        b.addEventListener('click', async function () {
+          try { await post('/api/internal/tasks/' + encodeURIComponent(taskId) + '/approval', { action: b.dataset.approval }); toast('Aprovação registada.'); closeModal(); loadTasks(); }
+          catch (err) { showError(err.message); }
+        });
+      });
+      $all('[data-check]', root).forEach(function (c) {
+        c.addEventListener('change', async function () {
+          try { await put('/api/internal/tasks/' + encodeURIComponent(taskId) + '/checklist/' + encodeURIComponent(c.dataset.check), { done: c.checked }); }
+          catch (err) { showError(err.message); }
+        });
+      });
+      [['#ops-check', '/checklist'], ['#ops-subtask', '/subtasks'], ['#ops-dep', '/dependencies'],
+       ['#ops-comment', '/comments'], ['#ops-attach', '/attachments']].forEach(function (pair) {
+        var f = $(pair[0]); if (!f) return;
+        f.addEventListener('submit', async function (e) {
+          e.preventDefault();
+          try { await post('/api/internal/tasks/' + encodeURIComponent(taskId) + pair[1], formValues(f)); toast('Guardado.'); openOpsTask(taskId); }
+          catch (err) { showError(err.message); }
+        });
+      });
+      $all('[data-dep-del]', root).forEach(function (b) {
+        b.addEventListener('click', async function () {
+          try { await del('/api/internal/tasks/' + encodeURIComponent(taskId) + '/dependencies/' + encodeURIComponent(b.dataset.depDel)); openOpsTask(taskId); }
+          catch (err) { showError(err.message); }
+        });
+      });
+      $all('[data-ops-task]', root).forEach(function (el) {
+        el.addEventListener('click', function () { openOpsTask(el.dataset.opsTask); });
+      });
+    }
+
+    var tabs = [['tarefas', 'Central de tarefas'], ['projetos', 'Projetos'], ['departamentos', 'Departamentos'], ['modelos', 'Modelos e recorrências']];
+    var html = viewHead('Operação WorkLab', 'Departamentos, projetos e central de tarefas. Tarefas internas nunca aparecem ao cliente, mesmo vinculadas a ele.') +
+      (summary ? '<div class="grid grid-4">' + statCard('Hoje', summary.today, summary.date) + statCard('Atrasadas', summary.overdue, '') +
+        statCard('Aprovações pendentes', summary.pending_approvals, '') + statCard('Follow-ups comerciais', summary.commercial_followups_open, '') + '</div>' : '') +
+      '<div class="ops-tabs mt">' + tabs.map(function (t) {
+        return '<button class="btn' + (opsState.tab === t[0] ? ' btn-gold' : '') + '" data-ops-tab="' + t[0] + '">' + esc(t[1]) + '</button>';
+      }).join(' ') + '</div><div id="ops-body" class="mt"></div>';
+    viewEl.innerHTML = html;
+    var bodyEl = $('#ops-body');
+
+    function renderTasksTab() {
+      bodyEl.innerHTML =
+        '<div class="card"><h3>Nova tarefa</h3><form id="ops-new-task">' +
+        '<div class="form-row"><label>Título<input name="title" required></label><label>Departamento<select name="department_id">' + opsOptions(departments.filter(function (d) { return d.active !== false; }), '', 'Sem departamento') + '</select></label></div>' +
+        '<div class="form-row-3"><label>Projeto<select name="project_id">' + opsOptions(projects.map(function (p) { return { id: p.id, name: p.title }; }), '', 'Sem projeto') + '</select></label>' +
+        '<label>Cliente vinculado<select name="company_id">' + opsOptions(companies, '', 'Sem cliente') + '</select></label>' +
+        '<label>Responsável<select name="assignee_id">' + opsOptions(users, '', 'Eu / sem responsável') + '</select></label></div>' +
+        '<div class="form-row-3"><label>Prioridade<select name="priority">' + opsOptions(OPS_PRIORITY, 'normal') + '</select></label>' +
+        '<label>Prazo<input type="date" name="due_date"></label><label>Etiquetas (vírgulas)<input name="tags" placeholder="urgente, cliente"></label></div>' +
+        '<label>Descrição<textarea name="description" rows="2"></textarea></label>' +
+        '<label class="check"><input type="checkbox" name="requires_approval"> Exige aprovação</label>' +
+        '<button class="btn btn-gold" type="submit">Criar tarefa</button></form></div>' +
+        '<div class="card mt"><div class="ops-filters">' +
+        '<label>Pesquisar<input id="f-q" value="' + esc(opsState.filters.q || '') + '"></label>' +
+        '<label>Status<select id="f-status">' + opsOptions(OPS_TASK_STATUS, opsState.filters.status, 'Todos') + '</select></label>' +
+        '<label>Prioridade<select id="f-priority">' + opsOptions(OPS_PRIORITY, opsState.filters.priority, 'Todas') + '</select></label>' +
+        '<label>Departamento<select id="f-department_id">' + opsOptions(departments, opsState.filters.department_id, 'Todos') + '</select></label>' +
+        '<label>Cliente<select id="f-company_id">' + opsOptions(companies, opsState.filters.company_id, 'Todos') + '</select></label>' +
+        '<label>Responsável<select id="f-assignee_id">' + opsOptions(users, opsState.filters.assignee_id, 'Todos') + '</select></label>' +
+        '<label>Projeto<select id="f-project_id">' + opsOptions(projects.map(function (p) { return { id: p.id, name: p.title }; }), opsState.filters.project_id, 'Todos') + '</select></label>' +
+        '<label>Ordenar<select id="f-sort"><option value="due_date">Prazo</option><option value="priority">Prioridade</option><option value="title">Título</option><option value="created_at">Criação</option></select></label>' +
+        '<label>Agrupar<select id="f-group"><option value="">Sem agrupamento</option><option value="cliente">Por cliente</option><option value="departamento">Por departamento</option><option value="responsavel">Por responsável</option><option value="projeto">Por projeto</option><option value="status">Por status</option></select></label>' +
+        '</div><div class="mt"><button class="btn" data-ops-view="lista">Lista</button> <button class="btn" data-ops-view="kanban">Kanban</button> ' +
+        '<button class="btn" data-ops-view="calendario">Calendário</button> <button class="btn" id="ops-mine">Minhas tarefas</button> ' +
+        '<button class="btn" id="ops-all">Todas</button> <button class="btn" id="ops-overdue">Atrasadas</button></div></div>' +
+        '<div id="ops-tasks" class="mt">' + loadingHtml('A carregar tarefas…') + '</div>';
+      $('#ops-new-task').addEventListener('submit', async function (e) {
+        e.preventDefault(); var v = formValues(e.target);
+        v.tags = v.tags ? v.tags.split(',').map(function (x) { return x.trim(); }).filter(Boolean) : [];
+        v.requires_approval = e.target.requires_approval.checked;
+        Object.keys(v).forEach(function (k) { if (v[k] === '') delete v[k]; });
+        try { await post('/api/internal/tasks', v); toast('Tarefa criada.'); loadTasks(); }
+        catch (err) { showError(err.message); }
+      });
+      ['q', 'status', 'priority', 'department_id', 'company_id', 'assignee_id', 'project_id', 'sort'].forEach(function (k) {
+        $('#f-' + k).addEventListener('change', function (e) { opsState.filters[k] = e.target.value; loadTasks(); });
+      });
+      $('#f-group').value = opsState.group;
+      $('#f-group').addEventListener('change', function (e) { opsState.group = e.target.value; loadTasks(); });
+      $all('[data-ops-view]', bodyEl).forEach(function (b) {
+        b.addEventListener('click', function () { opsState.view = b.dataset.opsView; opsState.group = ''; renderTasksTab(); });
+      });
+      $('#ops-mine').addEventListener('click', function () { opsState.filters.view = 'mine'; loadTasks(); });
+      $('#ops-all').addEventListener('click', function () { opsState.filters = {}; opsState.group = ''; renderTasksTab(); });
+      $('#ops-overdue').addEventListener('click', function () { opsState.filters.overdue = 'true'; loadTasks(); });
+      loadTasks().catch(function (e) { $('#ops-tasks').innerHTML = '<p class="error-text">' + esc(e.message) + '</p>'; });
+    }
+    function renderProjectsTab() {
+      bodyEl.innerHTML =
+        '<div class="card"><h3>Novo projeto</h3><form id="ops-new-project">' +
+        '<div class="form-row"><label>Nome<input name="title" required></label><label>Departamento<select name="department_id">' + opsOptions(departments.filter(function (d) { return d.active !== false; }), '', 'Sem departamento') + '</select></label></div>' +
+        '<div class="form-row-3"><label>Cliente vinculado<select name="company_id">' + opsOptions(companies, '', 'Projeto interno') + '</select></label>' +
+        '<label>Responsável<select name="responsible_id">' + opsOptions(users, '', 'Eu / sem responsável') + '</select></label>' +
+        '<label>Status<select name="status">' + opsOptions(OPS_PROJECT_STATUS, 'planejado') + '</select></label></div>' +
+        '<div class="form-row-3"><label>Prioridade<select name="priority">' + opsOptions(OPS_PRIORITY, 'normal') + '</select></label>' +
+        '<label>Início<input type="date" name="start_date"></label><label>Prazo<input type="date" name="due_date"></label></div>' +
+        '<label>Objetivo<input name="objective"></label><label>Descrição<textarea name="description" rows="2"></textarea></label>' +
+        '<button class="btn btn-gold" type="submit">Criar projeto</button></form></div>' +
+        (projects.length ? projects.map(function (p) {
+          return '<div class="card mt"><div class="list-item"><span><strong>' + esc(p.title) + '</strong><br><span class="small muted">' +
+            esc(opsLabel(OPS_PROJECT_STATUS, p.status)) + ' · ' + esc(deptName(p.department_id)) + ' · ' + esc(companyName(p.company_id)) + ' · ' + esc(userName(p.responsible_id)) + '</span></span>' +
+            '<span class="small">' + p.progress_percent + '% (' + p.progress_done + '/' + p.progress_total + ')</span></div>' +
+            '<div class="ops-progress"><i style="width:' + p.progress_percent + '%"></i></div>' +
+            '<p class="small muted">Progresso: ' + esc(p.progress_criteria || '') + '</p>' +
+            '<button class="btn btn-sm" data-project-tasks="' + esc(p.id) + '">Ver tarefas</button> <span id="proj-tasks-' + esc(p.id) + '"></span></div>';
+        }).join('') : emptyState('Sem projetos visíveis', 'Crie o primeiro projeto acima.'));
+      $('#ops-new-project').addEventListener('submit', async function (e) {
+        e.preventDefault(); var v = formValues(e.target);
+        Object.keys(v).forEach(function (k) { if (v[k] === '') delete v[k]; });
+        try { await post('/api/internal/projects', v); toast('Projeto criado.'); route(); }
+        catch (err) { showError(err.message); }
+      });
+      $all('[data-project-tasks]', bodyEl).forEach(function (b) {
+        b.addEventListener('click', async function () {
+          var box = document.getElementById('proj-tasks-' + b.dataset.projectTasks);
+          try {
+            var r = await get('/api/internal/projects/' + encodeURIComponent(b.dataset.projectTasks) + '/tasks');
+            box.innerHTML = (r.tasks || []).length ? r.tasks.map(taskRow).join('') : '<p class="small muted">Sem tarefas.</p>';
+            $all('[data-ops-task]', box).forEach(function (el) { el.addEventListener('click', function () { openOpsTask(el.dataset.opsTask); }); });
+          } catch (err) { showError(err.message); }
+        });
+      });
+    }
+    function renderDepartmentsTab() {
+      bodyEl.innerHTML =
+        (isOwner ? '<div class="card"><h3>Novo departamento</h3><form id="ops-new-dept" class="inline-form">' +
+          '<label>Nome<input name="name" required></label><label>Descrição<input name="description"></label>' +
+          '<label>Responsável<select name="responsible_id">' + opsOptions(users, '', 'Sem responsável') + '</select></label>' +
+          '<button class="btn btn-gold" type="submit">Criar</button></form></div>' : '') +
+        '<div class="grid grid-2 mt">' + departments.map(function (d) {
+          var ind = d.indicators || {};
+          return '<div class="card"><h3>' + esc(d.name) + (d.active === false ? ' <span class="small muted">(desativado)</span>' : '') + '</h3>' +
+            '<p class="small muted">' + esc(d.description || '') + '</p>' +
+            '<p class="small">Responsável: ' + esc(userName(d.responsible_id)) + '<br>Colaboradores: ' +
+            esc((d.members || []).map(function (m) { return m.name; }).join(', ') || '—') + '</p>' +
+            '<p class="small">Projetos ' + (ind.projects || 0) + ' · Tarefas abertas ' + (ind.tasks_open || 0) +
+            ' · Atrasadas ' + (ind.tasks_overdue || 0) + ' · Concluídas ' + (ind.tasks_completed || 0) + '</p>' +
+            (isOwner ? '<button class="btn btn-sm" data-dept-edit="' + esc(d.id) + '">Editar</button> ' +
+              '<button class="btn btn-sm" data-dept-archive="' + esc(d.id) + '">Arquivar</button>' : '') + '</div>';
+        }).join('') + '</div>';
+      if (isOwner) {
+        $('#ops-new-dept').addEventListener('submit', async function (e) {
+          e.preventDefault(); var v = formValues(e.target); if (!v.responsible_id) delete v.responsible_id;
+          try { await post('/api/internal/departments', v); toast('Departamento criado.'); route(); }
+          catch (err) { showError(err.message); }
+        });
+        $all('[data-dept-edit]', bodyEl).forEach(function (b) {
+          b.addEventListener('click', function () {
+            var d = departments.filter(function (x) { return x.id === b.dataset.deptEdit; })[0];
+            openModal('<h3>Editar departamento</h3><form id="dept-edit"><label>Nome<input name="name" value="' + esc(d.name) + '" required></label>' +
+              '<label>Descrição<textarea name="description" rows="2">' + esc(d.description || '') + '</textarea></label>' +
+              '<label>Responsável<select name="responsible_id">' + opsOptions(users, d.responsible_id, 'Sem responsável') + '</select></label>' +
+              '<label>Ordem<input type="number" name="sort_order" value="' + esc(d.sort_order || 0) + '"></label>' +
+              '<label class="check"><input type="checkbox" name="active"' + (d.active !== false ? ' checked' : '') + '> Ativo</label>' +
+              '<button class="btn btn-gold" type="submit">Guardar</button></form>');
+            $('#dept-edit').addEventListener('submit', async function (e) {
+              e.preventDefault(); var v = formValues(e.target); v.active = e.target.active.checked; v.sort_order = Number(v.sort_order) || 0;
+              try { await put('/api/internal/departments/' + encodeURIComponent(d.id), v); toast('Departamento atualizado.'); closeModal(); route(); }
+              catch (err) { showError(err.message); }
+            });
+          });
+        });
+        $all('[data-dept-archive]', bodyEl).forEach(function (b) {
+          b.addEventListener('click', async function () {
+            try { await post('/api/internal/departments/' + encodeURIComponent(b.dataset.deptArchive) + '/archive', {}); toast('Departamento arquivado.'); route(); }
+            catch (err) { showError(err.message); }
+          });
+        });
+      }
+    }
+    function renderTemplatesTab() {
+      bodyEl.innerHTML =
+        '<h3>Modelos reutilizáveis</h3><p class="small muted">Modelos só criam demandas quando aplicados explicitamente.</p>' +
+        (templates.length ? templates.map(function (t) {
+          return '<div class="card mt"><strong>' + esc(t.name) + '</strong> <span class="small muted">' + (t.items || []).length + ' tarefas</span>' +
+            '<ol class="small">' + (t.items || []).map(function (i) { return '<li>' + esc(i.title || i) + '</li>'; }).join('') + '</ol>' +
+            '<form class="inline-form" data-apply-template="' + esc(t.id) + '"><label>Cliente<select name="company_id">' + opsOptions(companies, '', 'Sem cliente') + '</select></label>' +
+            '<label>Departamento<select name="department_id">' + opsOptions(departments.filter(function (d) { return d.active !== false; }), t.department_id, 'Sem departamento') + '</select></label>' +
+            '<button class="btn btn-gold" type="submit">Aplicar modelo</button></form></div>';
+        }).join('') : emptyState('Sem modelos', '')) +
+        '<h3 class="mt">Tarefas recorrentes</h3>' +
+        '<div class="card"><form id="ops-new-rec"><div class="form-row"><label>Título<input name="title" required placeholder="Ex.: Analisar campanhas dos clientes"></label>' +
+        '<label>Frequência<select name="frequency"><option value="daily">Diária</option><option value="weekdays">Dias úteis</option><option value="weekly">Semanal</option><option value="monthly">Mensal</option><option value="custom">Personalizada (intervalo em dias)</option></select></label></div>' +
+        '<div class="form-row-3"><label>Intervalo<input type="number" name="interval_count" value="1" min="1"></label>' +
+        '<label>Início<input type="date" name="start_date"></label><label>Responsável<select name="assignee_id">' + opsOptions(users, '', 'Eu / sem responsável') + '</select></label></div>' +
+        '<div class="form-row"><label>Departamento<select name="department_id">' + opsOptions(departments.filter(function (d) { return d.active !== false; }), '', 'Sem departamento') + '</select></label>' +
+        '<label>Cliente<select name="company_id">' + opsOptions(companies, '', 'Sem cliente') + '</select></label></div>' +
+        '<button class="btn btn-gold" type="submit">Criar recorrência</button></form>' +
+        '<p class="small muted">A geração corre no backend, sem depender do navegador, e não duplica ocorrências após reinício.</p></div>' +
+        (recurrences.length ? recurrences.map(function (r) {
+          return '<div class="list-item"><span><strong>' + esc(r.title) + '</strong><br><span class="small muted">' + esc(r.frequency) +
+            ' · próxima: ' + esc(r.next_run_at || '—') + (r.active === false ? ' · desativada' : '') + '</span></span>' +
+            (r.active !== false ? '<button class="btn btn-sm" data-rec-off="' + esc(r.id) + '">Desativar</button>' : '') + '</div>';
+        }).join('') : '<p class="small muted">Sem recorrências.</p>');
+      $all('[data-apply-template]', bodyEl).forEach(function (f) {
+        f.addEventListener('submit', async function (e) {
+          e.preventDefault(); var v = formValues(f);
+          Object.keys(v).forEach(function (k) { if (v[k] === '') delete v[k]; });
+          try { var r = await post('/api/internal/templates/' + encodeURIComponent(f.dataset.applyTemplate) + '/apply', v); toast('Modelo aplicado: ' + r.created + ' tarefas criadas.'); route(); }
+          catch (err) { showError(err.message); }
+        });
+      });
+      $('#ops-new-rec').addEventListener('submit', async function (e) {
+        e.preventDefault(); var v = formValues(e.target); v.interval_count = Number(v.interval_count) || 1;
+        Object.keys(v).forEach(function (k) { if (v[k] === '') delete v[k]; });
+        try { await post('/api/internal/recurrences', v); toast('Recorrência criada.'); route(); }
+        catch (err) { showError(err.message); }
+      });
+      $all('[data-rec-off]', bodyEl).forEach(function (b) {
+        b.addEventListener('click', async function () {
+          try { await del('/api/internal/recurrences/' + encodeURIComponent(b.dataset.recOff)); toast('Recorrência desativada.'); route(); }
+          catch (err) { showError(err.message); }
+        });
+      });
+    }
+    function renderTab() {
+      $all('[data-ops-tab]', viewEl).forEach(function (b) { b.classList.toggle('btn-gold', b.dataset.opsTab === opsState.tab); });
+      if (opsState.tab === 'projetos') renderProjectsTab();
+      else if (opsState.tab === 'departamentos') renderDepartmentsTab();
+      else if (opsState.tab === 'modelos') renderTemplatesTab();
+      else renderTasksTab();
+    }
+    $all('[data-ops-tab]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () { opsState.tab = b.dataset.opsTab; renderTab(); });
+    });
+    renderTab();
+  }
+
+  /* ================= Minha Rotina + Notificações (Etapa 01.4) ================= */
+  var routineState = { date: null, scope: null, notifFilter: '' };
+  function routineTaskRow(t) {
+    return '<div class="list-item"><span><strong>' + esc(t.title) + '</strong>' +
+      (t.reasons && t.reasons.length ? '<br><span class="small" style="color:#8a6d3b">' + esc(t.reasons.join(' · ')) + '</span>' : '') +
+      '<br><span class="small muted">' + esc(t.department || 'Sem departamento') + ' · ' + esc(t.company_name || 'Interno') +
+      (t.project_title ? ' · ' + esc(t.project_title) : '') + ' · ' + esc(t.assignee_name || 'Sem responsável') +
+      (t.due_key ? ' · Prazo ' + esc(t.due_key.split('-').reverse().join('/')) + (t.due_time ? ' ' + esc(t.due_time) : '') : ' · Sem prazo') +
+      (t.is_overdue ? ' · <b class="ops-overdue">Atrasada ' + t.overdue_days + 'd</b>' : '') + '</span></span>' +
+      '<span class="small">' + esc(t.status_label || t.status) + '<br>' + esc(t.priority) +
+      (t.status !== 'concluida' && t.status !== 'cancelada'
+        ? '<br><button class="btn btn-sm" data-routine-done="' + esc(t.id) + '">Concluir</button> <button class="btn btn-sm" data-routine-open="' + esc(t.id) + '">Abrir</button>'
+        : '') + '</span></div>';
+  }
+  async function renderRoutine(viewEl) {
+    var qs = [];
+    if (routineState.date) qs.push('date=' + encodeURIComponent(routineState.date));
+    if (routineState.scope) qs.push('scope=' + encodeURIComponent(routineState.scope));
+    var r = await get('/api/internal/routine' + (qs.length ? '?' + qs.join('&') : ''));
+    var notifQs = routineState.notifFilter ? ('?' + routineState.notifFilter) : '';
+    var notif = await get('/api/internal/notifications' + notifQs).catch(function () { return { notifications: [], unread: 0 }; });
+    updateBellDot(notif.unread || r.unread_notifications || 0);
+    var dateBR = r.date.split('-').reverse().join('/');
+    var agendaBR = r.agenda_date.split('-').reverse().join('/');
+    function section(title, list) {
+      return '<div class="card"><h3>' + esc(title) + ' (' + list.length + ')</h3>' +
+        (list.length ? list.slice(0, 10).map(routineTaskRow).join('') : '<p class="small muted">Nada aqui.</p>') + '</div>';
+    }
+    function agendaItem(i) {
+      return '<div class="list-item"><span><strong>' + esc(i.time || 'Sem horário') + '</strong> · ' + esc(i.title) +
+        '<br><span class="small muted">' + esc(i.kind) + (i.department ? ' · ' + esc(i.department) : '') +
+        (i.company_name ? ' · ' + esc(i.company_name) : '') + (i.project_title ? ' · ' + esc(i.project_title) : '') +
+        (i.assignee_name ? ' · ' + esc(i.assignee_name) : '') + '</span></span>' +
+        '<span class="small">' + esc(i.status_label || i.status || '') + '<br>' + esc(i.priority || '') + '</span></div>';
+    }
+    var p = r.productivity || {};
+    var html = viewHead('Minha Rotina', r.greeting + ', ' + r.user_name + ' · ' + dateBR + ' · America/Sao_Paulo',
+      '<button class="btn' + (r.scope === 'mine' ? ' btn-gold' : '') + '" data-routine-scope="mine">Minhas</button> ' +
+      (r.can_consolidated ? '<button class="btn' + (r.scope === 'all' ? ' btn-gold' : '') + '" data-routine-scope="all">Toda a operação</button>' : '')) +
+      '<div class="grid grid-4">' +
+      statCard('Tarefas de hoje', r.counts.today, 'Concluídas hoje: ' + r.counts.completed_today) +
+      statCard('Atrasadas', r.counts.overdue, 'Urgentes: ' + r.counts.urgent) +
+      statCard('Progresso do dia', p.completion_percent_today + '%', p.completed_today + ' de ' + p.tasks_today + ' com prazo hoje') +
+      statCard('Notificações não lidas', notif.unread || 0, 'Em revisão/aprovação: ' + r.counts.review) + '</div>' +
+      '<div class="card mt"><h3>Tarefa rápida</h3><form id="routine-quick" class="inline-form">' +
+      '<label>Título<input name="title" required placeholder="Nova tarefa da rotina"></label>' +
+      '<label>Prazo<input type="date" name="due_date" value="' + esc(r.date) + '"></label>' +
+      '<label>Horário<input type="time" name="due_time"></label>' +
+      '<label>Prioridade<select name="priority"><option value="normal">Normal</option><option value="alta">Alta</option><option value="urgente">Urgente</option><option value="baixa">Baixa</option></select></label>' +
+      '<button class="btn btn-gold" type="submit">Adicionar</button></form>' +
+      '<p class="small muted">Sincroniza com a Central de Tarefas — sem lista duplicada.</p></div>' +
+      '<div class="card mt"><h3>Prioridades do dia</h3><p class="small muted">Regras determinísticas: atraso, prioridade, prazo e revisão/aprovação. Sem recomendações simuladas.</p>' +
+      (r.priorities.length ? r.priorities.map(routineTaskRow).join('') : '<p class="small muted">Nenhuma prioridade pendente.</p>') + '</div>' +
+      '<div class="card mt"><h3>Agenda — ' + esc(agendaBR) + '</h3>' +
+      '<div class="ops-tabs"><button class="btn btn-sm" data-agenda-nav="-1">← Dia anterior</button> ' +
+      '<button class="btn btn-sm" data-agenda-nav="0">Hoje</button> ' +
+      '<button class="btn btn-sm" data-agenda-nav="1">Dia seguinte →</button> ' +
+      '<input type="date" id="routine-agenda-date" value="' + esc(r.agenda_date) + '"></div>' +
+      '<h4>Com horário</h4>' + (r.agenda.timed.length ? r.agenda.timed.map(agendaItem).join('') : '<p class="small muted">Sem atividades com horário.</p>') +
+      '<h4>Sem horário definido</h4>' + (r.agenda.untimed.length ? r.agenda.untimed.map(agendaItem).join('') : '<p class="small muted">Nada sem horário.</p>') +
+      '<form id="routine-appt" class="inline-form mt"><label>Novo compromisso<input name="title" required></label>' +
+      '<label>Data<input type="date" name="date" value="' + esc(r.agenda_date) + '" required></label>' +
+      '<label>Horário<input type="time" name="time"></label><button class="btn" type="submit">Registar compromisso</button></form></div>' +
+      '<div class="grid grid-2 mt">' +
+      section('Hoje', r.sections.today) + section('Amanhã', r.sections.tomorrow) +
+      section('Esta semana', r.sections.week) + section('Este mês', r.sections.month) +
+      section('Atrasadas', r.sections.overdue) + section('Urgentes', r.sections.urgent) +
+      section('Aguardando revisão/aprovação', r.sections.review) + section('Concluídas recentes', r.sections.completed) +
+      '</div>' +
+      '<div class="grid grid-2 mt"><div class="card"><h3>Próximos compromissos</h3>' +
+      (r.appointments.length ? r.appointments.map(function (a) {
+        return '<div class="list-item"><span><strong>' + esc(a.title) + '</strong><br><span class="small muted">' +
+          esc(a.date.split('-').reverse().join('/')) + (a.time ? ' ' + esc(a.time) : '') + ' · ' + esc(a.department || 'WorkLab') + '</span></span>' +
+          '<span class="small">' + esc(a.status) + '</span></div>';
+      }).join('') : '<p class="small muted">Nenhum compromisso registado.</p>') + '</div>' +
+      '<div class="card"><h3>Follow-ups comerciais autorizados</h3>' +
+      (r.followups.length ? r.followups.map(function (f) {
+        return '<div class="list-item"><span><strong>' + esc(f.title) + '</strong><br><span class="small muted">' +
+          esc(f.company_name || '') + (f.due_key ? ' · ' + esc(f.due_key.split('-').reverse().join('/')) : '') +
+          (f.is_overdue ? ' · <b class="ops-overdue">Atrasado</b>' : '') + '</span></span></div>';
+      }).join('') : '<p class="small muted">Nenhum follow-up autorizado em aberto.</p>') + '</div></div>' +
+      (r.finance_dues ? '<div class="card mt"><h3>Vencimentos financeiros (autorizado)</h3>' +
+        (r.finance_dues.length ? r.finance_dues.map(function (e) {
+          return '<div class="list-item"><span><strong>' + esc(e.description) + '</strong><br><span class="small muted">' +
+            esc(e.company_name || 'WorkLab') + ' · Vence ' + esc(e.due_date.split('-').reverse().join('/')) +
+            (e.is_overdue ? ' · <b class="ops-overdue">Vencido</b>' : '') + '</span></span><span>' + money((e.amount_cents || 0) / 100) + '</span></div>';
+        }).join('') : '<p class="small muted">Nenhum vencimento em aberto.</p>') + '</div>' : '') +
+      '<div class="card mt"><h3>Produtividade</h3><div class="grid grid-4">' +
+      statCard('Do dia', p.tasks_today, '') + statCard('Concluídas hoje', p.completed_today, '') +
+      statCard('Pendentes', p.pending, '') + statCard('Atrasadas', p.overdue, '') + '</div>' +
+      '<h4>Próximas entregas</h4>' + ((p.next_deliveries || []).length ? p.next_deliveries.map(routineTaskRow).join('') : '<p class="small muted">Sem entregas próximas.</p>') + '</div>' +
+      (r.consolidated ? '<div class="card mt"><h3>Operação consolidada</h3><p class="small muted">Dados reais da Central de Tarefas.</p>' +
+        '<div class="grid grid-4">' + statCard('Abertas', r.consolidated.open_total, '') +
+        statCard('Atrasadas', r.consolidated.overdue, '') + statCard('Em revisão', r.consolidated.awaiting_review, '') +
+        statCard('Projetos com pendências', r.consolidated.projects_with_pending, '') + '</div>' +
+        '<h4>Por departamento</h4>' + Object.keys(r.consolidated.by_department).map(function (k) {
+          return '<div class="list-item"><span>' + esc(k) + '</span><strong>' + r.consolidated.by_department[k] + '</strong></div>'; }).join('') +
+        '<h4>Por colaborador</h4>' + Object.keys(r.consolidated.by_collaborator).map(function (k) {
+          return '<div class="list-item"><span>' + esc(k) + '</span><strong>' + r.consolidated.by_collaborator[k] + '</strong></div>'; }).join('') + '</div>' : '') +
+      (r.ai_studio ? '<div class="card mt"><h3>WorkLab AI Studio <span class="ai-badge">' + esc(r.ai_studio.status_label) + '</span></h3>' +
+        '<p class="small muted">Relatórios, recomendações, tarefas sugeridas, aprovações pendentes e reuniões dos agentes aparecerão aqui na Etapa 02. ' +
+        'Agentes ativos: ' + r.ai_studio.agents_active + '. Nenhum registo fictício é gerado.</p>' +
+        '<a class="btn btn-sm btn-outline" href="' + (session.scope === 'owner' ? '#/owner/ai-studio' : '#/interno/ai-studio') + '">Abrir AI Studio</a></div>' : '') +
+      '<div class="card mt" id="routine-notifications"><h3>Notificações internas (' + (notif.unread || 0) + ' não lidas)</h3>' +
+      '<div class="ops-tabs"><button class="btn btn-sm" data-notif-filter="">Todas</button> ' +
+      '<button class="btn btn-sm" data-notif-filter="unread=true">Não lidas</button> ' +
+      '<button class="btn btn-sm" data-notif-filter="kind=tarefa_atrasada">Atrasos</button> ' +
+      '<button class="btn btn-sm" data-notif-filter="kind=aprovacao_pendente">Aprovações</button> ' +
+      '<button class="btn btn-sm" id="notif-read-all">Marcar todas como lidas</button></div>' +
+      ((notif.notifications || []).length ? notif.notifications.map(function (n) {
+        return '<div class="list-item"><span><strong>' + esc(n.title) + '</strong>' +
+          (n.body ? '<br><span class="small">' + esc(n.body) + '</span>' : '') +
+          '<br><span class="small muted">' + esc(fmtDateTime(n.created_at)) + ' · ' + esc(n.kind) + (n.read_at ? ' · Lida' : ' · Não lida') + '</span></span>' +
+          '<span>' + (n.task_id ? '<button class="btn btn-sm" data-routine-open="' + esc(n.task_id) + '">Abrir tarefa</button> ' : '') +
+          (!n.read_at ? '<button class="btn btn-sm" data-notif-read="' + esc(n.id) + '">Marcar lida</button>' : '') + '</span></div>';
+      }).join('') : '<p class="small muted">Nenhuma notificação.</p>') +
+      '<p class="small muted">' + esc(r.temporal_alerts_note || '') + '</p></div>';
+    viewEl.innerHTML = html;
+    $all('[data-routine-scope]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () { routineState.scope = b.dataset.routineScope; route(); });
+    });
+    $all('[data-agenda-nav]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var base = b.dataset.agendaNav === '0' ? r.date : r.agenda_date;
+        var d = new Date(base + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + Number(b.dataset.agendaNav));
+        routineState.date = d.toISOString().slice(0, 10); route();
+      });
+    });
+    var dateInput = $('#routine-agenda-date', viewEl);
+    if (dateInput) dateInput.addEventListener('change', function () { routineState.date = dateInput.value; route(); });
+    $('#routine-quick', viewEl).addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/internal/tasks', formValues(e.target)); toast('Tarefa criada na Central de Tarefas.'); route(); }
+      catch (err) { showError(err.message); }
+    });
+    $('#routine-appt', viewEl).addEventListener('submit', async function (e) {
+      e.preventDefault();
+      try { await post('/api/internal/appointments', formValues(e.target)); toast('Compromisso registado.'); route(); }
+      catch (err) { showError(err.message); }
+    });
+    $all('[data-routine-done]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try { await post('/api/internal/tasks/' + encodeURIComponent(b.dataset.routineDone) + '/status', { status: 'concluida' }); toast('Tarefa concluída.'); route(); }
+        catch (err) { showError(err.message); }
+      });
+    });
+    $all('[data-routine-open]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try {
+          var d = await get('/api/internal/tasks/' + encodeURIComponent(b.dataset.routineOpen));
+          var t = d.task;
+          openModal('<h3>' + esc(t.title) + '</h3><p class="small muted">' + esc(t.status_label || t.status) + ' · ' + esc(t.priority) +
+            (t.due_key ? ' · Prazo ' + esc(t.due_key.split('-').reverse().join('/')) : '') + '</p>' +
+            (t.description ? '<p>' + esc(t.description) + '</p>' : '') +
+            '<form id="routine-task-status"><label>Status<select name="status">' +
+            [['pendente', 'Pendente'], ['planejada', 'Planejada'], ['em_andamento', 'Em andamento'], ['aguardando_informacoes', 'Aguardando informações'],
+             ['aguardando_execucao_humana', 'Aguardando execução humana'], ['em_revisao', 'Em revisão'], ['aguardando_aprovacao', 'Aguardando aprovação'],
+             ['aprovada', 'Aprovada'], ['concluida', 'Concluída'], ['cancelada', 'Cancelada']]
+              .map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === t.status ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
+            '</select></label><button class="btn btn-gold" type="submit">Atualizar status</button></form>' +
+            '<p class="small muted mt">Detalhes completos (checklist, comentários, anexos) na Operação → Central de Tarefas.</p>');
+          $('#routine-task-status').addEventListener('submit', async function (e) {
+            e.preventDefault();
+            try { await post('/api/internal/tasks/' + encodeURIComponent(t.id) + '/status', formValues(e.target)); toast('Status atualizado.'); closeModal(); route(); }
+            catch (err) { showError(err.message); }
+          });
+        } catch (err) { showError(err.message); }
+      });
+    });
+    $all('[data-notif-filter]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () { routineState.notifFilter = b.dataset.notifFilter; route(); });
+    });
+    $all('[data-notif-read]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try { await post('/api/internal/notifications/' + encodeURIComponent(b.dataset.notifRead) + '/read', {}); route(); }
+        catch (err) { showError(err.message); }
+      });
+    });
+    var readAll = $('#notif-read-all', viewEl);
+    if (readAll) readAll.addEventListener('click', async function () {
+      try { await post('/api/internal/notifications/read-all', {}); toast('Notificações marcadas como lidas.'); route(); }
+      catch (err) { showError(err.message); }
+    });
+  }
+
+  async function renderInternalFinance(viewEl) {
+    var r = await get('/api/internal/finance');
+    var rows = r.finance_entries || [];
+    viewEl.innerHTML = viewHead('Financeiro', 'Apenas lançamentos de clientes vinculados.') +
+      (rows.length ? rows.map(function (f) { return '<div class="list-item"><span>' + esc(f.description) + '</span><strong>' + money((f.amount_cents || 0) / 100) + '</strong></div>'; }).join('') : emptyState('Sem lançamentos visíveis', ''));
+  }
+  async function renderInternalContracts(viewEl) {
+    var r = await get('/api/internal/contracts');
+    var rows = r.contracts || [];
+    viewEl.innerHTML = viewHead('Contratos', 'Apenas contratos de clientes vinculados.') +
+      (rows.length ? rows.map(function (c) { return '<div class="list-item"><span>' + esc(c.title || 'Contrato') + '</span><strong>' + money((c.value_cents || 0) / 100) + '</strong></div>'; }).join('') : emptyState('Sem contratos visíveis', ''));
+  }
+  async function renderInternalReports(viewEl) {
+    var r = await get('/api/internal/reports');
+    viewEl.innerHTML = viewHead('Relatórios', 'Resumo dos clientes vinculados.') +
+      '<div class="grid grid-2">' + statCard('Clientes vinculados', r.companies, '') + statCard('Leads', r.leads, '') + '</div>';
+  }
+  var aiState = { section: 'visao-geral', q: '', department: '' };
+  async function renderInternalAi(viewEl) {
+    var r = await get('/api/internal/ai-studio');
+    var agentsR = await get('/api/internal/ai-studio/agents?limit=50' +
+      (aiState.q ? '&q=' + encodeURIComponent(aiState.q) : '') +
+      (aiState.department ? '&department=' + encodeURIComponent(aiState.department) : ''));
+    var agents = agentsR.agents || [];
+    var departments = [];
+    agents.forEach(function (a) { if (departments.indexOf(a.department) < 0) departments.push(a.department); });
+    function badge(status, label) { return '<span class="ai-badge ai-' + esc(status) + '">' + esc(label) + '</span>'; }
+    function agentCard(a) {
+      return '<div class="card ai-agent"><div class="ai-agent-head"><strong>' + esc(a.name) + '</strong>' +
+        badge('desativado', 'Desativado') + '</div>' +
+        '<p class="small muted">' + esc(a.specialty) + ' · ' + esc(a.department) +
+        (a.first_team ? ' · <b>Primeira equipa (Etapa 02)</b>' : '') + '</p>' +
+        '<p class="small">' + esc(a.description) + '</p>' +
+        '<p class="small muted">Autonomia prevista: ' + esc(a.autonomy_level) + '</p>' +
+        '<button class="btn btn-sm btn-outline" data-ai-agent="' + esc(a.slug) + '">Ver perfil</button></div>';
+    }
+    var tabs = r.sections.map(function (sec) {
+      return '<button class="btn btn-sm' + (aiState.section === sec.key ? ' btn-gold' : '') +
+        '" data-ai-section="' + esc(sec.key) + '">' + esc(sec.label) + '</button>';
+    }).join(' ');
+    var body = '';
+    if (aiState.section === 'visao-geral') {
+      body = '<div class="grid grid-4">' +
+        statCard('Agentes planeados', r.agents_total, '13 especialistas do planeamento original') +
+        statCard('Agentes ativos', r.agents_active, 'Nenhum — ativação na Etapa 02') +
+        statCard('Aguardando configuração', r.agents_awaiting_configuration, 'Todos desativados nesta etapa') +
+        statCard('Orçamento de referência', money(r.budget.monthly_reference_brl) + '/mês', 'Gasto: R$ 0,00 · sem provedor ligado') +
+        '</div><div class="card mt"><h3>Primeira equipa (Etapa 02)</h3><p>' + esc(r.first_team.join(' · ')) + '</p>' +
+        '<p class="small muted">Provedor preferido: ' + esc(r.provider.preferred) + ' (não configurado; arquitetura independente de provedor). ' +
+        esc(r.provider.note) + '</p><h4>Regras de autonomia</h4>' +
+        r.autonomy_rules.map(function (x) { return '<div class="list-item"><span>' + esc(x) + '</span></div>'; }).join('') + '</div>' +
+        '<div class="grid grid-3 mt">' + r.sections.map(function (sec) {
+          return '<div class="card"><strong>' + esc(sec.label) + '</strong> ' + badge(sec.status, sec.status_label) +
+            '<p class="small muted">' + esc(sec.description) + '</p></div>'; }).join('') + '</div>';
+    } else if (aiState.section === 'agentes') {
+      body = '<div class="card"><form id="ai-agent-filter" class="inline-form">' +
+        '<label>Pesquisar<input name="q" value="' + esc(aiState.q) + '" placeholder="Nome, especialidade…"></label>' +
+        '<label>Departamento<select name="department"><option value="">Todos</option>' +
+        departments.map(function (d) { return '<option' + (d === aiState.department ? ' selected' : '') + '>' + esc(d) + '</option>'; }).join('') +
+        '</select></label><button class="btn" type="submit">Filtrar</button></form>' +
+        '<p class="small muted">' + agents.length + ' agente(s) · todos desativados/aguardando configuração. Nenhum está a trabalhar ou a executar tarefas.</p></div>' +
+        '<div class="grid grid-3 mt">' + agents.map(agentCard).join('') + '</div>';
+    } else {
+      var sec = r.sections.filter(function (x) { return x.key === aiState.section; })[0] || r.sections[0];
+      body = '<div class="card"><h3>' + esc(sec.label) + ' ' + badge(sec.status, sec.status_label) + '</h3>' +
+        '<p>' + esc(sec.description) + '</p>' +
+        '<p class="small muted">Sem registos nesta etapa — nada é simulado. Esta área é ativada na Etapa 02, com aprovação do proprietário.</p></div>';
+    }
+    viewEl.innerHTML = viewHead('WorkLab AI Studio', 'Central de inteligência da WorkLab — fundação (Etapa 01.5), dentro do mesmo WorkHub.') +
+      '<div class="card"><p>' + esc(r.message) + '</p><div class="ops-tabs">' + tabs + '</div></div>' +
+      '<div class="mt">' + body + '</div>';
+    $all('[data-ai-section]', viewEl).forEach(function (b) {
+      b.addEventListener('click', function () { aiState.section = b.dataset.aiSection; route(); });
+    });
+    var filter = $('#ai-agent-filter', viewEl);
+    if (filter) filter.addEventListener('submit', function (e) {
+      e.preventDefault(); var v = formValues(e.target);
+      aiState.q = v.q || ''; aiState.department = v.department || ''; route();
+    });
+    $all('[data-ai-agent]', viewEl).forEach(function (b) {
+      b.addEventListener('click', async function () {
+        try {
+          var d = await get('/api/internal/ai-studio/agents/' + encodeURIComponent(b.dataset.aiAgent));
+          var a = d.agent, pr = a.profile || {};
+          openModal('<h3>' + esc(a.name) + '</h3><p class="small muted">' + esc(a.specialty) + ' · ' + esc(a.department) +
+            ' · ' + esc(a.status_label) + '</p><p>' + esc(a.description) + '</p>' +
+            '<h4>Responsabilidades</h4>' + a.responsibilities.map(function (x) { return '<div class="list-item"><span>' + esc(x) + '</span></div>'; }).join('') +
+            '<p class="small"><b>Autonomia prevista:</b> ' + esc(a.autonomy_level) + '</p>' +
+            '<p class="small"><b>Permissões previstas:</b> ' + esc(a.planned_permissions.join(', ') || '—') + '</p>' +
+            '<p class="small"><b>Integrações necessárias:</b> ' + esc(a.required_integrations.join(' · ')) + '</p>' +
+            '<p class="small muted">Instruções, personalidade, ferramentas, fontes, tarefas, execuções, recomendações, aprovações, tokens (' +
+            (pr.tokens_used || 0) + ') e custos (' + money((pr.cost_cents || 0) / 100) + '): ' + esc(pr.note || '') + '</p>');
+        } catch (err) { showError(err.message); }
+      });
+    });
+  }
+
   /* ---------- Arranque / login ---------- */
   function bindLogin() {
     $all('.login-tab').forEach(function (tab) {
@@ -1957,6 +2747,7 @@
         tab.classList.add('active');
         $('#form-login-client').hidden = tab.dataset.tab !== 'client';
         $('#form-login-owner').hidden = tab.dataset.tab !== 'owner';
+        var fi = $('#form-login-internal'); if (fi) fi.hidden = tab.dataset.tab !== 'internal';
         $('#login-error').hidden = true;
       });
     });
@@ -1975,6 +2766,17 @@
       try {
         var r = await post('/api/auth/owner', { pin: v.pin });
         saveToken(r.token, r.scope || 'owner', null);
+        showShell();
+      } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    });
+    var formInternal = $('#form-login-internal');
+    if (formInternal) formInternal.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var v = formValues(e.target); var err = $('#login-error');
+      try {
+        var r = await post('/api/auth/internal', { email: v.email, password: v.password });
+        saveToken(r.token, r.scope || 'internal', null, r.user || null);
+        location.hash = '#/interno';
         showShell();
       } catch (ex) { err.textContent = ex.message; err.hidden = false; }
     });

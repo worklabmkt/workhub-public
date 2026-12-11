@@ -40,6 +40,7 @@
         <div class="login-tabs" role="tablist">
           <button type="button" class="login-tab active" data-tab="client" role="tab">Sou cliente</button>
           <button type="button" class="login-tab" data-tab="owner" role="tab">Worklab</button>
+          <button type="button" class="login-tab" data-tab="internal" role="tab">Sou colaborador</button>
         </div>
         <form id="form-login-client" class="login-form">
           <label>E-mail da empresa
@@ -57,6 +58,16 @@
           </label>
           <p class="form-hint">Área reservada à Worklab — gestão de empresas e financeiro.</p>
           <button type="submit" class="btn btn-gold btn-block">Entrar no sistema Worklab</button>
+        </form>
+        <form id="form-login-internal" class="login-form" hidden>
+          <label>E-mail do colaborador
+            <input type="email" name="email" required autocomplete="email" placeholder="nome@worklab.com.br">
+          </label>
+          <label>Senha
+            <input type="password" name="password" required autocomplete="current-password" placeholder="Senha individual">
+          </label>
+          <p class="form-hint">Acesso individual da equipa WorkLab, criado pelo proprietário. Cada colaborador vê apenas os módulos e clientes autorizados.</p>
+          <button type="submit" class="btn btn-gold btn-block">Entrar como colaborador</button>
         </form>
         <p id="login-error" class="error-text" role="alert" hidden></p>
         <p class="login-foot">WorkHub by WorkLab · Osasco — São Paulo · Atendimento em todo o Brasil</p>

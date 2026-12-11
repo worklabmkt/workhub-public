@@ -153,23 +153,190 @@ const COLUMNS = {
   internal_members: {
     id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', area: 'TEXT', role: 'TEXT',
   },
+  // Etapa 01.2 (M01) — colaboradores internos com login próprio.
+  internal_users: {
+    id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', email: 'TEXT NOT NULL',
+    password_hash: 'TEXT NOT NULL', role: 'TEXT', department: 'TEXT',
+    permissions: "JSONB NOT NULL DEFAULT '[]'", company_ids: "JSONB NOT NULL DEFAULT '[]'",
+    department_id: 'TEXT',
+    active: 'BOOLEAN NOT NULL DEFAULT true', last_login_at: 'TEXT',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  // Etapa 01.2 (M02) — papéis com permissões por módulo (modelos reutilizáveis).
+  roles: {
+    id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL',
+    permissions: "JSONB NOT NULL DEFAULT '[]'", created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  // Etapa 01.3 (M03) — departamentos editáveis pelo proprietário.
+  departments: {
+    id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', description: 'TEXT',
+    responsible_id: 'TEXT', responsible_type: "TEXT NOT NULL DEFAULT 'human'",
+    sort_order: 'INTEGER NOT NULL DEFAULT 0',
+    active: 'BOOLEAN NOT NULL DEFAULT true', archived_at: 'TEXT',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  // Etapa 01.3 (M04) — projetos internos e de cliente (colunas aditivas;
+  // title/status legados preservados, status normalizado no servidor).
   projects: {
     id: 'TEXT PRIMARY KEY', title: 'TEXT NOT NULL', company_id: 'TEXT',
     contract_id: 'TEXT', status: "TEXT NOT NULL DEFAULT 'active'",
+    description: 'TEXT', objective: 'TEXT', department_id: 'TEXT',
+    department: 'TEXT', responsible_id: 'TEXT',
+    responsible_type: "TEXT NOT NULL DEFAULT 'human'",
+    member_ids: "JSONB NOT NULL DEFAULT '[]'",
+    start_date: 'TEXT', due_date: 'TEXT', priority: "TEXT NOT NULL DEFAULT 'normal'",
+    visibility: "TEXT NOT NULL DEFAULT 'internal'", archived_at: 'TEXT',
+    created_by: 'TEXT', created_by_type: 'TEXT', updated_at: 'TEXT',
     created_at: 'TEXT NOT NULL',
   },
+  // Etapa 01.3 (M05) — central de tarefas. project_id passa a opcional
+  // (tarefas independentes); visibility='internal' nunca aparece ao cliente,
+  // mesmo vinculada a um cliente/projeto do cliente.
   tasks: {
-    id: 'TEXT PRIMARY KEY', project_id: 'TEXT NOT NULL', title: 'TEXT NOT NULL',
+    id: 'TEXT PRIMARY KEY', project_id: 'TEXT', title: 'TEXT NOT NULL',
     status: "TEXT NOT NULL DEFAULT 'todo'", priority: "TEXT NOT NULL DEFAULT 'medium'",
     assignee_id: 'TEXT', due_date: 'TEXT', created_at: 'TEXT NOT NULL',
+    description: 'TEXT', department_id: 'TEXT', department: 'TEXT',
+    company_id: 'TEXT', parent_task_id: 'TEXT',
+    creator_id: 'TEXT', creator_type: 'TEXT',
+    assignee_type: "TEXT NOT NULL DEFAULT 'human'", assignee_agent_id: 'TEXT',
+    participant_ids: "JSONB NOT NULL DEFAULT '[]'",
+    start_date: 'TEXT', due_at: 'TEXT', due_time: 'TEXT',
+    tags: "JSONB NOT NULL DEFAULT '[]'",
+    result: 'TEXT', requires_approval: 'BOOLEAN NOT NULL DEFAULT false',
+    approver_id: 'TEXT', approved_at: 'TEXT', completed_at: 'TEXT',
+    version: 'INTEGER NOT NULL DEFAULT 1',
+    visibility: "TEXT NOT NULL DEFAULT 'internal'",
+    recurrence_id: 'TEXT', occurrence_key: 'TEXT',
+    template_id: 'TEXT', archived_at: 'TEXT', updated_at: 'TEXT',
   },
   task_checklist: {
     id: 'TEXT PRIMARY KEY', task_id: 'TEXT NOT NULL', title: 'TEXT NOT NULL',
-    done: 'BOOLEAN NOT NULL DEFAULT false',
+    done: 'BOOLEAN NOT NULL DEFAULT false', sort_order: 'INTEGER NOT NULL DEFAULT 0',
+    created_at: 'TEXT', updated_at: 'TEXT',
   },
   task_comments: {
     id: 'TEXT PRIMARY KEY', task_id: 'TEXT NOT NULL', author: 'TEXT',
     body: 'TEXT NOT NULL', created_at: 'TEXT NOT NULL',
+    author_id: 'TEXT', author_type: 'TEXT', visibility: "TEXT NOT NULL DEFAULT 'internal'",
+  },
+  // Etapa 01.3 (M06) — dependências, anexos (metadados/link), histórico,
+  // aprovações, recorrências, modelos e notificações internas.
+  task_dependencies: {
+    id: 'TEXT PRIMARY KEY', task_id: 'TEXT NOT NULL', depends_on_task_id: 'TEXT NOT NULL',
+    created_by: 'TEXT', created_at: 'TEXT NOT NULL',
+  },
+  task_attachments: {
+    id: 'TEXT PRIMARY KEY', task_id: 'TEXT', project_id: 'TEXT',
+    name: 'TEXT NOT NULL', url: 'TEXT', mime_type: 'TEXT',
+    size_bytes: 'INTEGER', uploaded_by: 'TEXT', uploaded_by_type: 'TEXT',
+    visibility: "TEXT NOT NULL DEFAULT 'internal'", created_at: 'TEXT NOT NULL',
+  },
+  task_history: {
+    id: 'TEXT PRIMARY KEY', task_id: 'TEXT', project_id: 'TEXT',
+    actor_id: 'TEXT', actor_type: 'TEXT', action: 'TEXT NOT NULL',
+    details: "JSONB NOT NULL DEFAULT '{}'", created_at: 'TEXT NOT NULL',
+  },
+  task_approvals: {
+    id: 'TEXT PRIMARY KEY', task_id: 'TEXT NOT NULL', action: 'TEXT NOT NULL',
+    approver_id: 'TEXT', approver_type: 'TEXT', notes: 'TEXT',
+    delivery_version: 'INTEGER', created_at: 'TEXT NOT NULL',
+  },
+  task_recurrences: {
+    id: 'TEXT PRIMARY KEY', title: 'TEXT NOT NULL', description: 'TEXT',
+    frequency: 'TEXT NOT NULL', interval_count: 'INTEGER NOT NULL DEFAULT 1',
+    weekdays: "JSONB NOT NULL DEFAULT '[]'", day_of_month: 'INTEGER',
+    time_of_day: 'TEXT', start_date: 'TEXT', end_date: 'TEXT',
+    department_id: 'TEXT', project_id: 'TEXT', company_id: 'TEXT',
+    assignee_id: 'TEXT', assignee_type: "TEXT NOT NULL DEFAULT 'human'",
+    priority: "TEXT NOT NULL DEFAULT 'normal'", tags: "JSONB NOT NULL DEFAULT '[]'",
+    requires_approval: 'BOOLEAN NOT NULL DEFAULT false',
+    active: 'BOOLEAN NOT NULL DEFAULT true', last_generated_key: 'TEXT',
+    next_run_at: 'TEXT', created_by: 'TEXT', created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  task_templates: {
+    id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', description: 'TEXT',
+    kind: "TEXT NOT NULL DEFAULT 'project'", department_id: 'TEXT',
+    items: "JSONB NOT NULL DEFAULT '[]'",
+    active: 'BOOLEAN NOT NULL DEFAULT true',
+    created_by: 'TEXT', created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  internal_notifications: {
+    id: 'TEXT PRIMARY KEY', user_id: 'TEXT', kind: 'TEXT NOT NULL',
+    title: 'TEXT NOT NULL', body: 'TEXT', task_id: 'TEXT', project_id: 'TEXT',
+    // Etapa 01.4 (M07) — entidade relacionada, deduplicação e ator.
+    entity_type: 'TEXT', entity_id: 'TEXT', company_id: 'TEXT',
+    dedupe_key: 'TEXT', actor_id: 'TEXT', actor_type: 'TEXT',
+    read_at: 'TEXT', created_at: 'TEXT NOT NULL',
+  },
+  // Etapa 01.4 (M08) — compromissos internos registados (agenda da Minha
+  // Rotina). Preparado para reuniões/automações futuras (kind/actor_type),
+  // sem reuniões de IA nesta etapa.
+  internal_appointments: {
+    id: 'TEXT PRIMARY KEY', title: 'TEXT NOT NULL', description: 'TEXT',
+    date: 'TEXT NOT NULL', time: 'TEXT', end_time: 'TEXT',
+    department_id: 'TEXT', department: 'TEXT', company_id: 'TEXT',
+    project_id: 'TEXT', assignee_id: 'TEXT',
+    assignee_type: "TEXT NOT NULL DEFAULT 'human'",
+    participant_ids: "JSONB NOT NULL DEFAULT '[]'",
+    priority: "TEXT NOT NULL DEFAULT 'normal'",
+    status: "TEXT NOT NULL DEFAULT 'agendado'",
+    kind: "TEXT NOT NULL DEFAULT 'compromisso'",
+    created_by: 'TEXT', created_by_type: 'TEXT',
+    archived_at: 'TEXT', created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  // Etapa 01.5 (M09) — fundação do WorkLab AI Studio. Tabelas vazias nesta
+  // etapa (sem execuções/reuniões/consumo fictícios); agentes nascem
+  // desativados/aguardando configuração. Ativação só na Etapa 02.
+  ai_agents: {
+    id: 'TEXT PRIMARY KEY', slug: 'TEXT NOT NULL', name: 'TEXT NOT NULL',
+    specialty: 'TEXT', department: 'TEXT', description: 'TEXT',
+    responsibilities: "JSONB NOT NULL DEFAULT '[]'",
+    status: "TEXT NOT NULL DEFAULT 'aguardando_configuracao'",
+    autonomy_level: 'TEXT', planned_permissions: "JSONB NOT NULL DEFAULT '[]'",
+    required_integrations: "JSONB NOT NULL DEFAULT '[]'",
+    instructions: 'TEXT', provider: 'TEXT', model: 'TEXT',
+    sort_order: 'INTEGER NOT NULL DEFAULT 0',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  ai_agent_executions: {
+    id: 'TEXT PRIMARY KEY', agent_id: 'TEXT', task_id: 'TEXT', meeting_id: 'TEXT',
+    status: "TEXT NOT NULL DEFAULT 'pendente'", input_summary: 'TEXT',
+    output_summary: 'TEXT', error: 'TEXT', provider: 'TEXT', model: 'TEXT',
+    tokens_input: 'INTEGER NOT NULL DEFAULT 0', tokens_output: 'INTEGER NOT NULL DEFAULT 0',
+    cost_cents: 'INTEGER NOT NULL DEFAULT 0',
+    started_at: 'TEXT', finished_at: 'TEXT', created_at: 'TEXT NOT NULL',
+  },
+  ai_meetings: {
+    id: 'TEXT PRIMARY KEY', title: 'TEXT NOT NULL', objective: 'TEXT',
+    participant_agent_ids: "JSONB NOT NULL DEFAULT '[]'",
+    status: "TEXT NOT NULL DEFAULT 'planejada'", summary: 'TEXT',
+    created_by: 'TEXT', scheduled_at: 'TEXT',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  ai_knowledge_items: {
+    id: 'TEXT PRIMARY KEY', title: 'TEXT NOT NULL', body: 'TEXT',
+    scope: "TEXT NOT NULL DEFAULT 'worklab'", company_id: 'TEXT',
+    source: 'TEXT', created_by: 'TEXT',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  ai_usage: {
+    id: 'TEXT PRIMARY KEY', agent_id: 'TEXT', execution_id: 'TEXT',
+    provider: 'TEXT', model: 'TEXT',
+    tokens_input: 'INTEGER NOT NULL DEFAULT 0', tokens_output: 'INTEGER NOT NULL DEFAULT 0',
+    cost_cents: 'INTEGER NOT NULL DEFAULT 0', created_at: 'TEXT NOT NULL',
+  },
+  ai_automations: {
+    id: 'TEXT PRIMARY KEY', name: 'TEXT NOT NULL', description: 'TEXT',
+    schedule: 'TEXT', agent_id: 'TEXT',
+    active: 'BOOLEAN NOT NULL DEFAULT false',
+    created_by: 'TEXT', created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
+  },
+  ai_settings: {
+    id: 'TEXT PRIMARY KEY', provider: 'TEXT', model: 'TEXT',
+    monthly_budget_cents: 'INTEGER NOT NULL DEFAULT 10000',
+    configured: 'BOOLEAN NOT NULL DEFAULT false',
+    created_at: 'TEXT NOT NULL', updated_at: 'TEXT',
   },
   audit_log: {
     id: 'TEXT PRIMARY KEY', actor: 'TEXT', action: 'TEXT NOT NULL',
@@ -179,7 +346,7 @@ const COLUMNS = {
   // Suporte (não fazem parte do modelo de negócio, mas são necessárias):
   sessions: {
     token_hash: 'TEXT PRIMARY KEY', scope: "TEXT NOT NULL",
-    company_id: 'TEXT', expires_at: 'TEXT NOT NULL', created_at: 'TEXT NOT NULL',
+    company_id: 'TEXT', user_id: 'TEXT', expires_at: 'TEXT NOT NULL', created_at: 'TEXT NOT NULL',
   },
   company_access: {
     company_id: 'TEXT PRIMARY KEY', email: 'TEXT NOT NULL',
@@ -191,10 +358,11 @@ const COLUMNS = {
 };
 
 const TABLES = Object.keys(COLUMNS);
-const JSONB_COLS = new Set(['custom_fields', 'field_mapping', 'details']);
+const ARRAY_JSONB_COLS = new Set(['permissions', 'company_ids', 'member_ids', 'participant_ids', 'tags', 'weekdays', 'items', 'responsibilities', 'planned_permissions', 'required_integrations', 'participant_agent_ids']); // participant_ids também em internal_appointments (01.4)
+const JSONB_COLS = new Set(['custom_fields', 'field_mapping', 'details', ...ARRAY_JSONB_COLS]);
 const NUMERIC_COLS = new Set(['spend']);
-const INT_COLS = new Set(['impressions', 'clicks', 'leads_count', 'reach', 'received', 'imported', 'duplicates', 'invalid', 'value_cents', 'amount_cents', 'months', 'unread_count']);
-const BOOL_COLS = new Set(['done', 'paid', 'active']);
+const INT_COLS = new Set(['impressions', 'clicks', 'leads_count', 'reach', 'received', 'imported', 'duplicates', 'invalid', 'value_cents', 'amount_cents', 'months', 'unread_count', 'sort_order', 'version', 'delivery_version', 'interval_count', 'day_of_month', 'size_bytes', 'tokens_input', 'tokens_output', 'cost_cents', 'monthly_budget_cents']);
+const BOOL_COLS = new Set(['done', 'paid', 'active', 'requires_approval', 'configured']);
 
 function nowIso() { return new Date().toISOString(); }
 function newId() { return crypto.randomUUID(); }
@@ -248,6 +416,40 @@ async function initPostgres() {
   await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "status" TEXT');
   await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "kind" TEXT');
   await pool.query('ALTER TABLE "whatsapp_messages" ADD COLUMN IF NOT EXISTS "template_name" TEXT');
+  // Etapa 01.2 — M01/M02 (só aditivas): sessões ligadas ao colaborador e
+  // índice único de e-mail interno (case-insensitive).
+  await pool.query('ALTER TABLE "sessions" ADD COLUMN IF NOT EXISTS "user_id" TEXT');
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS "internal_users_email_lower_idx" ON "internal_users" (LOWER(email))');
+  // Etapa 01.3 — M03..M06, só aditivas: acrescenta qualquer coluna nova de
+  // COLUMNS a tabelas já existentes (sem DROP, sem reescrever dados).
+  for (const table of TABLES) {
+    for (const [col, type] of Object.entries(COLUMNS[table])) {
+      const baseType = type.replace(/ PRIMARY KEY/i, '').replace(/ NOT NULL/i, '');
+      await pool.query(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "${col}" ${baseType}`);
+    }
+  }
+  // Tarefas independentes: project_id deixa de ser obrigatório.
+  await pool.query('ALTER TABLE "tasks" ALTER COLUMN "project_id" DROP NOT NULL');
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS "departments_name_lower_idx" ON "departments" (LOWER(name))');
+  // Recorrências idempotentes: uma ocorrência por regra/data, mesmo após
+  // reinício do servidor ou geração concorrente.
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS "tasks_recurrence_occurrence_idx" ON "tasks" (recurrence_id, occurrence_key)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "tasks_assignee_idx" ON "tasks" (assignee_id)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "tasks_company_idx" ON "tasks" (company_id)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "tasks_department_idx" ON "tasks" (department_id)');
+  // Etapa 01.4 — M07/M08, só aditivas: colunas novas entram pelo ciclo
+  // genérico acima; índices de notificações/compromissos (dedupe único
+  // parcial: NULLs não colidem).
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS "internal_notifications_dedupe_idx" ON "internal_notifications" (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL');
+  await pool.query('CREATE INDEX IF NOT EXISTS "internal_notifications_user_idx" ON "internal_notifications" (user_id, read_at)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "internal_appointments_date_idx" ON "internal_appointments" (date, assignee_id)');
+  // Etapa 01.5 — M09: índices da fundação do AI Studio (slug único do
+  // agente; filtros por agente/status/data nas listagens futuras).
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS "ai_agents_slug_idx" ON "ai_agents" (slug)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "ai_agents_department_idx" ON "ai_agents" (department, status)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "ai_agent_executions_agent_idx" ON "ai_agent_executions" (agent_id, created_at)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "ai_usage_agent_idx" ON "ai_usage" (agent_id, created_at)');
+  await pool.query('CREATE INDEX IF NOT EXISTS "ai_knowledge_scope_idx" ON "ai_knowledge_items" (scope, company_id)');
 }
 
 function pgRow(table, row) {
@@ -256,7 +458,7 @@ function pgRow(table, row) {
   const out = { ...row };
   for (const col of Object.keys(out)) {
     if (JSONB_COLS.has(col) && typeof out[col] === 'string') {
-      try { out[col] = JSON.parse(out[col]); } catch { out[col] = {}; }
+      try { out[col] = JSON.parse(out[col]); } catch { out[col] = ARRAY_JSONB_COLS.has(col) ? [] : {}; }
     }
     if (NUMERIC_COLS.has(col) && out[col] !== null && out[col] !== undefined) out[col] = Number(out[col]);
     if (INT_COLS.has(col) && out[col] !== null && out[col] !== undefined) out[col] = Number(out[col]);
@@ -266,7 +468,7 @@ function pgRow(table, row) {
 
 function pgValue(col, value) {
   if (value === undefined) return null;
-  if (JSONB_COLS.has(col)) return JSON.stringify(value || {});
+  if (JSONB_COLS.has(col)) return JSON.stringify(value == null ? (ARRAY_JSONB_COLS.has(col) ? [] : {}) : value);
   return value;
 }
 
@@ -318,7 +520,7 @@ function jsonRow(table, row) {
   if (!row) return null;
   const out = { ...row };
   for (const col of Object.keys(out)) {
-    if (JSONB_COLS.has(col) && out[col] === undefined) out[col] = {};
+    if (JSONB_COLS.has(col) && out[col] === undefined) out[col] = ARRAY_JSONB_COLS.has(col) ? [] : {};
     if (NUMERIC_COLS.has(col) && out[col] != null) out[col] = Number(out[col]);
     if (INT_COLS.has(col) && out[col] != null) out[col] = Number(out[col]);
   }
@@ -364,7 +566,7 @@ async function get(table, id) {
   }
   const data = loadJson();
   const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
-    ? 'company_id' : 'id';
+    ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
   return jsonRow(table, data[table].find((r) => r[pk] === id) || null);
 }
 
@@ -416,7 +618,7 @@ async function update(table, id, patch) {
   }
   const data = loadJson();
   const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
-    ? 'company_id' : 'id';
+    ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
   const row = data[table].find((r) => r[pk] === id);
   if (!row) return null;
   Object.assign(row, changes);
@@ -442,7 +644,7 @@ async function remove(table, id) {
   }
   const data = loadJson();
   const pk = table === 'meta_configs' || table === 'whatsapp_settings' || table === 'company_access' || table === 'meta_oauth_tokens'
-    ? 'company_id' : 'id';
+    ? 'company_id' : table === 'sessions' ? 'token_hash' : 'id';
   data[table] = data[table].filter((r) => r[pk] !== id);
   saveJson();
   return true;
