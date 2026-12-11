@@ -2457,9 +2457,19 @@
     renderTab();
   }
 
-  /* ================= Minha Rotina + Notificações (Etapa 01.4) ================= */
-  var routineState = { date: null, scope: null, notifFilter: '' };
+  /* ================= Minha Rotina + Notificações (Etapa 01.4) =================
+     Página reorganizada (aprovada pelo João): topo com saudação/data e
+     botão + Nova tarefa bem visível; só as 3 prioridades do dia em
+     destaque; Tarefas de hoje em lista simples (hora/cliente,
+     concluir/reabrir); Atrasadas só quando houver; Agenda de hoje por
+     hora em coluna ao lado; o resto secundário recolhido em "Ver mais".
+     Mesmos endpoints e dados reais da Etapa 01 — sem estruturas novas.
+     Todos os cliques são ligados com addEventListener (sem handlers
+     inline), para funcionarem no app real publicado. */
+  var routineState = { date: null, scope: null, notifFilter: '', moreOpen: false };
   function routineTaskRow(t) {
+    var done = t.status === 'concluida';
+    var cancelled = t.status === 'cancelada';
     return '<div class="list-item"><span><strong>' + esc(t.title) + '</strong>' +
       (t.reasons && t.reasons.length ? '<br><span class="small" style="color:#8a6d3b">' + esc(t.reasons.join(' · ')) + '</span>' : '') +
       '<br><span class="small muted">' + esc(t.department || 'Sem departamento') + ' · ' + esc(t.company_name || 'Interno') +
@@ -2467,9 +2477,48 @@
       (t.due_key ? ' · Prazo ' + esc(t.due_key.split('-').reverse().join('/')) + (t.due_time ? ' ' + esc(t.due_time) : '') : ' · Sem prazo') +
       (t.is_overdue ? ' · <b class="ops-overdue">Atrasada ' + t.overdue_days + 'd</b>' : '') + '</span></span>' +
       '<span class="small">' + esc(t.status_label || t.status) + '<br>' + esc(t.priority) +
-      (t.status !== 'concluida' && t.status !== 'cancelada'
-        ? '<br><button class="btn btn-sm" data-routine-done="' + esc(t.id) + '">Concluir</button> <button class="btn btn-sm" data-routine-open="' + esc(t.id) + '">Abrir</button>'
+      (!cancelled
+        ? '<br>' + (done
+            ? '<button class="btn btn-sm" data-routine-reopen="' + esc(t.id) + '">Reabrir</button>'
+            : '<button class="btn btn-sm" data-routine-done="' + esc(t.id) + '">Concluir</button>') +
+          ' <button class="btn btn-sm" data-routine-open="' + esc(t.id) + '">Abrir</button>'
         : '') + '</span></div>';
+  }
+  /* Linha simples da lista principal: hora · título · cliente, com
+     concluir/reabrir e abrir. Sem a densidade da linha completa. */
+  function routineSimpleRow(t) {
+    var done = t.status === 'concluida';
+    var meta = [t.company_name || 'Interno'];
+    if (t.department) meta.push(t.department);
+    if (t.project_title) meta.push(t.project_title);
+    if (t.priority === 'urgente' || t.priority === 'alta') meta.push('Prioridade ' + t.priority);
+    if (t.is_overdue) meta.push('Atrasada há ' + t.overdue_days + ' dia(s)');
+    return '<div class="routine-row' + (done ? ' is-done' : '') + '">' +
+      '<span class="routine-row-time">' + esc(t.due_time || '—') + '</span>' +
+      '<span class="routine-row-main"><strong>' + esc(t.title) + '</strong>' +
+      '<span class="small muted">' + esc(meta.join(' · ')) + '</span></span>' +
+      '<span class="routine-row-actions">' +
+      (done
+        ? '<button class="btn btn-sm" data-routine-reopen="' + esc(t.id) + '">Reabrir</button>'
+        : '<button class="btn btn-sm btn-gold" data-routine-done="' + esc(t.id) + '">Concluir</button>') +
+      '<button class="btn btn-sm btn-ghost" data-routine-open="' + esc(t.id) + '">Abrir</button>' +
+      '</span></div>';
+  }
+  function routinePriorityCard(t, i) {
+    var meta = [t.company_name || 'Interno'];
+    if (t.due_time) meta.push(t.due_time);
+    if (t.department) meta.push(t.department);
+    return '<div class="routine-priority">' +
+      '<span class="routine-priority-num" aria-hidden="true">' + (i + 1) + '</span>' +
+      '<span class="routine-row-main"><strong>' + esc(t.title) + '</strong>' +
+      '<span class="small muted">' + esc(meta.join(' · ')) + '</span>' +
+      (t.reasons && t.reasons.length
+        ? '<span class="small routine-priority-why">' + esc(t.reasons.join(' · ')) + '</span>' : '') +
+      '</span>' +
+      '<span class="routine-row-actions">' +
+      '<button class="btn btn-sm btn-gold" data-routine-done="' + esc(t.id) + '">Concluir</button>' +
+      '<button class="btn btn-sm btn-ghost" data-routine-open="' + esc(t.id) + '">Abrir</button>' +
+      '</span></div>';
   }
   async function renderRoutine(viewEl) {
     var qs = [];
@@ -2481,49 +2530,118 @@
     updateBellDot(notif.unread || r.unread_notifications || 0);
     var dateBR = r.date.split('-').reverse().join('/');
     var agendaBR = r.agenda_date.split('-').reverse().join('/');
+    var longDate = new Date(r.date + 'T12:00:00Z').toLocaleDateString('pt-BR',
+      { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    longDate = longDate.charAt(0).toUpperCase() + longDate.slice(1);
     function section(title, list) {
       return '<div class="card"><h3>' + esc(title) + ' (' + list.length + ')</h3>' +
         (list.length ? list.slice(0, 10).map(routineTaskRow).join('') : '<p class="small muted">Nada aqui.</p>') + '</div>';
     }
+    var AGENDA_KIND = { tarefa: 'Tarefa', compromisso: 'Compromisso', followup: 'Follow-up', financeiro: 'Financeiro' };
     function agendaItem(i) {
-      return '<div class="list-item"><span><strong>' + esc(i.time || 'Sem horário') + '</strong> · ' + esc(i.title) +
-        '<br><span class="small muted">' + esc(i.kind) + (i.department ? ' · ' + esc(i.department) : '') +
-        (i.company_name ? ' · ' + esc(i.company_name) : '') + (i.project_title ? ' · ' + esc(i.project_title) : '') +
-        (i.assignee_name ? ' · ' + esc(i.assignee_name) : '') + '</span></span>' +
-        '<span class="small">' + esc(i.status_label || i.status || '') + '<br>' + esc(i.priority || '') + '</span></div>';
+      var done = i.status === 'concluida' || i.status === 'concluido';
+      var meta = [AGENDA_KIND[i.kind] || i.kind];
+      if (i.company_name) meta.push(i.company_name);
+      if (i.department) meta.push(i.department);
+      if (i.project_title) meta.push(i.project_title);
+      if (i.assignee_name) meta.push(i.assignee_name);
+      if (done) meta.push('Concluída');
+      return '<div class="routine-agenda-item' + (done ? ' is-done' : '') + '">' +
+        '<span class="routine-row-time">' + esc(i.time || '—') + '</span>' +
+        '<span class="routine-row-main"><strong>' + esc(i.title) + '</strong>' +
+        '<span class="small muted">' + esc(meta.join(' · ')) + '</span></span></div>';
     }
     var p = r.productivity || {};
-    var html = viewHead('Minha Rotina', r.greeting + ', ' + r.user_name + ' · ' + dateBR + ' · America/Sao_Paulo',
-      '<button class="btn' + (r.scope === 'mine' ? ' btn-gold' : '') + '" data-routine-scope="mine">Minhas</button> ' +
-      (r.can_consolidated ? '<button class="btn' + (r.scope === 'all' ? ' btn-gold' : '') + '" data-routine-scope="all">Toda a operação</button>' : '')) +
-      '<div class="grid grid-4">' +
+    /* Tarefas de hoje: abertas com prazo hoje + concluídas com prazo hoje
+       (para dar para reabrir sem sair da página). Concluídas no fim. */
+    var todayById = {};
+    (r.sections.today || []).forEach(function (t) { todayById[t.id] = t; });
+    (r.sections.completed || []).forEach(function (t) {
+      if (t.due_key === r.date && !todayById[t.id]) todayById[t.id] = t;
+    });
+    var todayList = Object.keys(todayById).map(function (k) { return todayById[k]; })
+      .sort(function (a, b) {
+        var da = a.status === 'concluida' ? 1 : 0, db = b.status === 'concluida' ? 1 : 0;
+        if (da !== db) return da - db;
+        var ta = a.due_time || '99:99', tb = b.due_time || '99:99';
+        if (ta !== tb) return ta < tb ? -1 : 1;
+        return String(a.title).localeCompare(String(b.title));
+      });
+    var todayDone = todayList.filter(function (t) { return t.status === 'concluida'; }).length;
+    var topPriorities = (r.priorities || []).slice(0, 3);
+    var overdue = r.sections.overdue || [];
+    var agendaIsToday = r.agenda_date === r.date;
+
+    var html =
+      /* ---- Topo: saudação, data e + Nova tarefa bem visível ---- */
+      '<div class="view-head routine-head"><div>' +
+      '<p class="view-eyebrow">Worklab · Minha Rotina</p>' +
+      '<h1>' + esc(r.greeting) + ', ' + esc(r.user_name) + '</h1>' +
+      '<p>' + esc(longDate) + ' · ' + esc(dateBR) +
+      (todayList.length ? ' · ' + todayDone + ' de ' + todayList.length + ' tarefa(s) de hoje concluída(s)' : '') +
+      '</p></div>' +
+      '<div class="actions"><button class="btn btn-gold routine-new-btn" id="routine-new-task" type="button">+ Nova tarefa</button></div></div>' +
+
+      '<div class="routine-layout"><div class="routine-main">' +
+
+      /* ---- Só as 3 prioridades do dia, em destaque ---- */
+      '<div class="card routine-priorities"><h3>Prioridades do dia</h3>' +
+      (topPriorities.length
+        ? topPriorities.map(routinePriorityCard).join('')
+        : '<p class="small muted">Nenhuma prioridade pendente. Dia limpo — aproveita para avançar o que está em espera.</p>') +
+      '</div>' +
+
+      /* ---- Tarefas de hoje: lista simples com hora/cliente ---- */
+      '<div class="card mt"><h3>Tarefas de hoje (' + todayList.length + ')</h3>' +
+      (todayList.length
+        ? todayList.map(routineSimpleRow).join('')
+        : '<p class="small muted">Nenhuma tarefa com prazo para hoje. Usa o botão + Nova tarefa para adicionar.</p>') +
+      '</div>' +
+
+      /* ---- Atrasadas: só quando houver ---- */
+      (overdue.length
+        ? '<div class="card mt routine-overdue-card"><h3>Atrasadas (' + overdue.length + ')</h3>' +
+          overdue.slice(0, 10).map(routineSimpleRow).join('') +
+          (overdue.length > 10 ? '<p class="small muted">E mais ' + (overdue.length - 10) + ' na Central de Tarefas.</p>' : '') +
+          '</div>'
+        : '') +
+      '</div>' +
+
+      /* ---- Agenda de hoje por hora, em coluna ao lado ---- */
+      '<aside class="card routine-agenda"><h3>' +
+      (agendaIsToday ? 'Agenda de hoje' : 'Agenda — ' + esc(agendaBR)) + '</h3>' +
+      '<div class="ops-tabs routine-agenda-nav">' +
+      '<button class="btn btn-sm" data-agenda-nav="-1" type="button">← Anterior</button>' +
+      '<button class="btn btn-sm" data-agenda-nav="0" type="button">Hoje</button>' +
+      '<button class="btn btn-sm" data-agenda-nav="1" type="button">Seguinte →</button>' +
+      '<input type="date" id="routine-agenda-date" value="' + esc(r.agenda_date) + '" aria-label="Data da agenda"></div>' +
+      (r.agenda.timed.length
+        ? r.agenda.timed.map(agendaItem).join('')
+        : '<p class="small muted">Sem atividades com horário' + (agendaIsToday ? ' hoje' : ' neste dia') + '.</p>') +
+      (r.agenda.untimed.length
+        ? '<h4>Sem horário definido</h4>' + r.agenda.untimed.map(agendaItem).join('')
+        : '') +
+      '<button class="btn btn-sm btn-outline mt" id="routine-new-appt" type="button">+ Novo compromisso</button>' +
+      '</aside></div>' +
+
+      /* ---- Resto secundário, recolhido ---- */
+      '<button class="btn btn-ghost btn-block mt routine-more-btn" id="routine-more-toggle" type="button" ' +
+      'aria-expanded="' + (routineState.moreOpen ? 'true' : 'false') + '" aria-controls="routine-more">' +
+      (routineState.moreOpen ? 'Ver menos ▴' : 'Ver mais ▾') + '</button>' +
+      '<div id="routine-more"' + (routineState.moreOpen ? '' : ' hidden') + '>' +
+      '<div class="card mt"><h3>Âmbito</h3><div class="ops-tabs">' +
+      '<button class="btn btn-sm' + (r.scope === 'mine' ? ' btn-gold' : '') + '" data-routine-scope="mine" type="button">Minhas</button>' +
+      (r.can_consolidated ? '<button class="btn btn-sm' + (r.scope === 'all' ? ' btn-gold' : '') + '" data-routine-scope="all" type="button">Toda a operação</button>' : '') +
+      '</div><p class="small muted">Sincroniza com a Central de Tarefas — sem lista duplicada. ' +
+      'Prioridades por regras determinísticas: atraso, prioridade, prazo e revisão/aprovação. Sem recomendações simuladas.</p></div>' +
+      '<div class="grid grid-4 mt">' +
       statCard('Tarefas de hoje', r.counts.today, 'Concluídas hoje: ' + r.counts.completed_today) +
       statCard('Atrasadas', r.counts.overdue, 'Urgentes: ' + r.counts.urgent) +
       statCard('Progresso do dia', p.completion_percent_today + '%', p.completed_today + ' de ' + p.tasks_today + ' com prazo hoje') +
       statCard('Notificações não lidas', notif.unread || 0, 'Em revisão/aprovação: ' + r.counts.review) + '</div>' +
-      '<div class="card mt"><h3>Tarefa rápida</h3><form id="routine-quick" class="inline-form">' +
-      '<label>Título<input name="title" required placeholder="Nova tarefa da rotina"></label>' +
-      '<label>Prazo<input type="date" name="due_date" value="' + esc(r.date) + '"></label>' +
-      '<label>Horário<input type="time" name="due_time"></label>' +
-      '<label>Prioridade<select name="priority"><option value="normal">Normal</option><option value="alta">Alta</option><option value="urgente">Urgente</option><option value="baixa">Baixa</option></select></label>' +
-      '<button class="btn btn-gold" type="submit">Adicionar</button></form>' +
-      '<p class="small muted">Sincroniza com a Central de Tarefas — sem lista duplicada.</p></div>' +
-      '<div class="card mt"><h3>Prioridades do dia</h3><p class="small muted">Regras determinísticas: atraso, prioridade, prazo e revisão/aprovação. Sem recomendações simuladas.</p>' +
-      (r.priorities.length ? r.priorities.map(routineTaskRow).join('') : '<p class="small muted">Nenhuma prioridade pendente.</p>') + '</div>' +
-      '<div class="card mt"><h3>Agenda — ' + esc(agendaBR) + '</h3>' +
-      '<div class="ops-tabs"><button class="btn btn-sm" data-agenda-nav="-1">← Dia anterior</button> ' +
-      '<button class="btn btn-sm" data-agenda-nav="0">Hoje</button> ' +
-      '<button class="btn btn-sm" data-agenda-nav="1">Dia seguinte →</button> ' +
-      '<input type="date" id="routine-agenda-date" value="' + esc(r.agenda_date) + '"></div>' +
-      '<h4>Com horário</h4>' + (r.agenda.timed.length ? r.agenda.timed.map(agendaItem).join('') : '<p class="small muted">Sem atividades com horário.</p>') +
-      '<h4>Sem horário definido</h4>' + (r.agenda.untimed.length ? r.agenda.untimed.map(agendaItem).join('') : '<p class="small muted">Nada sem horário.</p>') +
-      '<form id="routine-appt" class="inline-form mt"><label>Novo compromisso<input name="title" required></label>' +
-      '<label>Data<input type="date" name="date" value="' + esc(r.agenda_date) + '" required></label>' +
-      '<label>Horário<input type="time" name="time"></label><button class="btn" type="submit">Registar compromisso</button></form></div>' +
       '<div class="grid grid-2 mt">' +
-      section('Hoje', r.sections.today) + section('Amanhã', r.sections.tomorrow) +
-      section('Esta semana', r.sections.week) + section('Este mês', r.sections.month) +
-      section('Atrasadas', r.sections.overdue) + section('Urgentes', r.sections.urgent) +
+      section('Amanhã', r.sections.tomorrow) + section('Esta semana', r.sections.week) +
+      section('Este mês', r.sections.month) + section('Urgentes', r.sections.urgent) +
       section('Aguardando revisão/aprovação', r.sections.review) + section('Concluídas recentes', r.sections.completed) +
       '</div>' +
       '<div class="grid grid-2 mt"><div class="card"><h3>Próximos compromissos</h3>' +
@@ -2561,20 +2679,95 @@
         'Agentes ativos: ' + r.ai_studio.agents_active + '. Nenhum registo fictício é gerado.</p>' +
         '<a class="btn btn-sm btn-outline" href="' + (session.scope === 'owner' ? '#/owner/ai-studio' : '#/interno/ai-studio') + '">Abrir AI Studio</a></div>' : '') +
       '<div class="card mt" id="routine-notifications"><h3>Notificações internas (' + (notif.unread || 0) + ' não lidas)</h3>' +
-      '<div class="ops-tabs"><button class="btn btn-sm" data-notif-filter="">Todas</button> ' +
-      '<button class="btn btn-sm" data-notif-filter="unread=true">Não lidas</button> ' +
-      '<button class="btn btn-sm" data-notif-filter="kind=tarefa_atrasada">Atrasos</button> ' +
-      '<button class="btn btn-sm" data-notif-filter="kind=aprovacao_pendente">Aprovações</button> ' +
-      '<button class="btn btn-sm" id="notif-read-all">Marcar todas como lidas</button></div>' +
+      '<div class="ops-tabs"><button class="btn btn-sm" data-notif-filter="" type="button">Todas</button> ' +
+      '<button class="btn btn-sm" data-notif-filter="unread=true" type="button">Não lidas</button> ' +
+      '<button class="btn btn-sm" data-notif-filter="kind=tarefa_atrasada" type="button">Atrasos</button> ' +
+      '<button class="btn btn-sm" data-notif-filter="kind=aprovacao_pendente" type="button">Aprovações</button> ' +
+      '<button class="btn btn-sm" id="notif-read-all" type="button">Marcar todas como lidas</button></div>' +
       ((notif.notifications || []).length ? notif.notifications.map(function (n) {
         return '<div class="list-item"><span><strong>' + esc(n.title) + '</strong>' +
           (n.body ? '<br><span class="small">' + esc(n.body) + '</span>' : '') +
           '<br><span class="small muted">' + esc(fmtDateTime(n.created_at)) + ' · ' + esc(n.kind) + (n.read_at ? ' · Lida' : ' · Não lida') + '</span></span>' +
-          '<span>' + (n.task_id ? '<button class="btn btn-sm" data-routine-open="' + esc(n.task_id) + '">Abrir tarefa</button> ' : '') +
-          (!n.read_at ? '<button class="btn btn-sm" data-notif-read="' + esc(n.id) + '">Marcar lida</button>' : '') + '</span></div>';
+          '<span>' + (n.task_id ? '<button class="btn btn-sm" data-routine-open="' + esc(n.task_id) + '" type="button">Abrir tarefa</button> ' : '') +
+          (!n.read_at ? '<button class="btn btn-sm" data-notif-read="' + esc(n.id) + '" type="button">Marcar lida</button>' : '') + '</span></div>';
       }).join('') : '<p class="small muted">Nenhuma notificação.</p>') +
-      '<p class="small muted">' + esc(r.temporal_alerts_note || '') + '</p></div>';
+      '<p class="small muted">' + esc(r.temporal_alerts_note || '') + '</p></div>' +
+      '</div>';
     viewEl.innerHTML = html;
+
+    /* ---- Cliques: todos ligados aqui, sem handlers inline ---- */
+    function bindTaskStatus(selector, status, message) {
+      $all(selector, viewEl).forEach(function (b) {
+        b.addEventListener('click', async function () {
+          b.disabled = true;
+          try {
+            var id = b.dataset.routineDone || b.dataset.routineReopen;
+            await post('/api/internal/tasks/' + encodeURIComponent(id) + '/status', { status: status });
+            toast(message); route();
+          } catch (err) { b.disabled = false; showError(err.message); }
+        });
+      });
+    }
+    bindTaskStatus('[data-routine-done]', 'concluida', 'Tarefa concluída.');
+    bindTaskStatus('[data-routine-reopen]', 'pendente', 'Tarefa reaberta.');
+
+    var moreBtn = $('#routine-more-toggle', viewEl);
+    if (moreBtn) moreBtn.addEventListener('click', function () {
+      routineState.moreOpen = !routineState.moreOpen;
+      var box = $('#routine-more', viewEl);
+      if (box) box.hidden = !routineState.moreOpen;
+      moreBtn.setAttribute('aria-expanded', routineState.moreOpen ? 'true' : 'false');
+      moreBtn.textContent = routineState.moreOpen ? 'Ver menos ▴' : 'Ver mais ▾';
+    });
+
+    var newTaskBtn = $('#routine-new-task', viewEl);
+    if (newTaskBtn) newTaskBtn.addEventListener('click', function () {
+      openModal('<div class="modal-head"><h2>Nova tarefa</h2>' +
+        '<button class="btn btn-ghost btn-sm" id="routine-modal-close" type="button">Fechar</button></div>' +
+        '<form id="routine-quick" class="mt">' +
+        '<label>Título<input name="title" required placeholder="Nova tarefa da rotina" autocomplete="off"></label>' +
+        '<div class="form-row-3">' +
+        '<label>Prazo<input type="date" name="due_date" value="' + esc(r.date) + '"></label>' +
+        '<label>Horário<input type="time" name="due_time"></label>' +
+        '<label>Prioridade<select name="priority"><option value="normal">Normal</option><option value="alta">Alta</option><option value="urgente">Urgente</option><option value="baixa">Baixa</option></select></label></div>' +
+        '<button class="btn btn-gold btn-block" type="submit">Criar tarefa</button>' +
+        '<p class="small muted mt">Entra na Central de Tarefas e aparece aqui na Minha Rotina.</p></form>');
+      var closeBtn = $('#routine-modal-close');
+      if (closeBtn) closeBtn.addEventListener('click', closeModal);
+      var titleInput = $('#routine-quick input[name="title"]');
+      if (titleInput) titleInput.focus();
+      $('#routine-quick').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        try {
+          await post('/api/internal/tasks', formValues(e.target));
+          closeModal(); toast('Tarefa criada na Central de Tarefas.'); route();
+        } catch (err) { showError(err.message); }
+      });
+    });
+
+    var newApptBtn = $('#routine-new-appt', viewEl);
+    if (newApptBtn) newApptBtn.addEventListener('click', function () {
+      openModal('<div class="modal-head"><h2>Novo compromisso</h2>' +
+        '<button class="btn btn-ghost btn-sm" id="routine-modal-close" type="button">Fechar</button></div>' +
+        '<form id="routine-appt" class="mt">' +
+        '<label>Título<input name="title" required autocomplete="off"></label>' +
+        '<div class="form-row-3">' +
+        '<label>Data<input type="date" name="date" value="' + esc(r.agenda_date) + '" required></label>' +
+        '<label>Horário<input type="time" name="time"></label></div>' +
+        '<button class="btn btn-gold btn-block" type="submit">Registar compromisso</button></form>');
+      var closeBtn = $('#routine-modal-close');
+      if (closeBtn) closeBtn.addEventListener('click', closeModal);
+      var titleInput = $('#routine-appt input[name="title"]');
+      if (titleInput) titleInput.focus();
+      $('#routine-appt').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        try {
+          await post('/api/internal/appointments', formValues(e.target));
+          closeModal(); toast('Compromisso registado.'); route();
+        } catch (err) { showError(err.message); }
+      });
+    });
+
     $all('[data-routine-scope]', viewEl).forEach(function (b) {
       b.addEventListener('click', function () { routineState.scope = b.dataset.routineScope; route(); });
     });
@@ -2587,28 +2780,14 @@
     });
     var dateInput = $('#routine-agenda-date', viewEl);
     if (dateInput) dateInput.addEventListener('change', function () { routineState.date = dateInput.value; route(); });
-    $('#routine-quick', viewEl).addEventListener('submit', async function (e) {
-      e.preventDefault();
-      try { await post('/api/internal/tasks', formValues(e.target)); toast('Tarefa criada na Central de Tarefas.'); route(); }
-      catch (err) { showError(err.message); }
-    });
-    $('#routine-appt', viewEl).addEventListener('submit', async function (e) {
-      e.preventDefault();
-      try { await post('/api/internal/appointments', formValues(e.target)); toast('Compromisso registado.'); route(); }
-      catch (err) { showError(err.message); }
-    });
-    $all('[data-routine-done]', viewEl).forEach(function (b) {
-      b.addEventListener('click', async function () {
-        try { await post('/api/internal/tasks/' + encodeURIComponent(b.dataset.routineDone) + '/status', { status: 'concluida' }); toast('Tarefa concluída.'); route(); }
-        catch (err) { showError(err.message); }
-      });
-    });
     $all('[data-routine-open]', viewEl).forEach(function (b) {
       b.addEventListener('click', async function () {
         try {
           var d = await get('/api/internal/tasks/' + encodeURIComponent(b.dataset.routineOpen));
           var t = d.task;
-          openModal('<h3>' + esc(t.title) + '</h3><p class="small muted">' + esc(t.status_label || t.status) + ' · ' + esc(t.priority) +
+          openModal('<div class="modal-head"><h2>' + esc(t.title) + '</h2>' +
+            '<button class="btn btn-ghost btn-sm" id="routine-modal-close" type="button">Fechar</button></div>' +
+            '<p class="small muted">' + esc(t.status_label || t.status) + ' · ' + esc(t.priority) +
             (t.due_key ? ' · Prazo ' + esc(t.due_key.split('-').reverse().join('/')) : '') + '</p>' +
             (t.description ? '<p>' + esc(t.description) + '</p>' : '') +
             '<form id="routine-task-status"><label>Status<select name="status">' +
@@ -2618,6 +2797,8 @@
               .map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === t.status ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
             '</select></label><button class="btn btn-gold" type="submit">Atualizar status</button></form>' +
             '<p class="small muted mt">Detalhes completos (checklist, comentários, anexos) na Operação → Central de Tarefas.</p>');
+          var closeBtn = $('#routine-modal-close');
+          if (closeBtn) closeBtn.addEventListener('click', closeModal);
           $('#routine-task-status').addEventListener('submit', async function (e) {
             e.preventDefault();
             try { await post('/api/internal/tasks/' + encodeURIComponent(t.id) + '/status', formValues(e.target)); toast('Status atualizado.'); closeModal(); route(); }
@@ -2627,17 +2808,17 @@
       });
     });
     $all('[data-notif-filter]', viewEl).forEach(function (b) {
-      b.addEventListener('click', function () { routineState.notifFilter = b.dataset.notifFilter; route(); });
+      b.addEventListener('click', function () { routineState.notifFilter = b.dataset.notifFilter; routineState.moreOpen = true; route(); });
     });
     $all('[data-notif-read]', viewEl).forEach(function (b) {
       b.addEventListener('click', async function () {
-        try { await post('/api/internal/notifications/' + encodeURIComponent(b.dataset.notifRead) + '/read', {}); route(); }
+        try { await post('/api/internal/notifications/' + encodeURIComponent(b.dataset.notifRead) + '/read', {}); routineState.moreOpen = true; route(); }
         catch (err) { showError(err.message); }
       });
     });
     var readAll = $('#notif-read-all', viewEl);
     if (readAll) readAll.addEventListener('click', async function () {
-      try { await post('/api/internal/notifications/read-all', {}); toast('Notificações marcadas como lidas.'); route(); }
+      try { await post('/api/internal/notifications/read-all', {}); toast('Notificações marcadas como lidas.'); routineState.moreOpen = true; route(); }
       catch (err) { showError(err.message); }
     });
   }
