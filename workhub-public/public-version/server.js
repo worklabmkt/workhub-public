@@ -279,6 +279,17 @@ function decryptMetaToken(enc) {
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
 }
+// Limite de tempo para uma chamada ao Meta: sem isto, um endpoint lento
+// do Meta deixava o pedido pendurado (o "Guardar seleção" chegou a ficar
+// 30 s sem resposta num teste). Rejeita com a mensagem dada, sem cancelar
+// o trabalho do servidor.
+function withTimeout(promise, ms, message) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message || ('Tempo esgotado ao fim de ' + ms + ' ms.'))), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
 async function graphGet(path, token, params) {
   const qs = new URLSearchParams({ access_token: token, ...(params || {}) });
   const res = await fetch('https://graph.facebook.com/' + META_GRAPH_VERSION + path + '?' + qs.toString());
@@ -381,23 +392,40 @@ async function getPageToken(companyId, pageId, userToken) {
 // para tudo. Só o código 190 com subcódigo de token expirado/inválido
 // (463/467) é "ligação expirada"; o resto diz o que falhou de facto.
 function metaErrorResponse(res, e, context) {
+  // Mantém o 401 quando a ligação expirou de facto (o frontend e os
+  // testes anteriores contam com ele); o resto é 502 com a causa real.
   if (e && e.metaCode === 190) {
     const msg = String(e.message || '');
     if (e.metaSubcode === 463 || e.metaSubcode === 467 || /expir/i.test(msg)) {
       return sendError(res, 401, 'A ligação ao Facebook expirou. Volta a ligar.');
     }
-    if (/Page access token/i.test(msg)) {
-      return sendError(res, 502, 'O Facebook exige o token da Página para esta operação. Desliga e volta a ligar o Facebook para renovar os tokens da Página.');
+    if (!/Page access token/i.test(msg)) {
+      return sendError(res, 401, 'A ligação ao Facebook falhou (' + msg + '). Volta a ligar.');
     }
-    return sendError(res, 401, 'A ligação ao Facebook falhou (' + msg + '). Volta a ligar.');
+  }
+  return sendError(res, 502, metaErrorText(e, context));
+}
+// Mesma mensagem que metaErrorResponse, mas como texto (para usar dentro
+// de respostas 200, por exemplo na sincronização, onde um erro do Meta a
+// ler os leads não pode aparecer como "0 leads" sem explicação).
+function metaErrorText(e, context) {
+  if (e && e.metaCode === 190) {
+    const msg = String(e.message || '');
+    if (e.metaSubcode === 463 || e.metaSubcode === 467 || /expir/i.test(msg)) {
+      return 'A ligação ao Facebook expirou. Volta a ligar.';
+    }
+    if (/Page access token/i.test(msg)) {
+      return 'O Facebook exige o token da Página para esta operação. Desliga e volta a ligar o Facebook para renovar os tokens da Página.';
+    }
+    return 'A ligação ao Facebook falhou (' + msg + '). Volta a ligar.';
   }
   if (e && (e.metaCode === 200 || e.metaCode === 10)) {
-    return sendError(res, 502, 'O Facebook não autorizou esta operação. Verifica se a permissão leads_retrieval (e ads_read) foi aprovada na app do Meta e aceite ao ligar o Facebook.');
+    return 'O Facebook não autorizou esta operação. Verifica se a permissão leads_retrieval (e ads_read) foi aprovada na app do Meta e aceite ao ligar o Facebook.';
   }
   if (e && e.metaCode === 100) {
-    return sendError(res, 502, 'O Facebook recusou o pedido: ' + (e.message || 'pedido inválido.'));
+    return 'O Facebook recusou o pedido: ' + (e.message || 'pedido inválido.');
   }
-  return sendError(res, 502, context + ': ' + ((e && e.message) || 'erro desconhecido.'));
+  return (context || 'Erro do Meta') + ': ' + ((e && e.message) || 'erro desconhecido.');
 }
 function normalizeAdAccountId(raw) {
   if (!raw) return null;
@@ -532,25 +560,68 @@ async function fetchMetaInsights(companyId, cfg, opts) {
   return data;
 }
 // Mapeia field_data de um lead do Meta (GET /{leadgen_id}) para o CRM.
+// Tolerante aos nomes dos campos: o formulário pode usar perguntas
+// personalizadas em português ("nome", "telefone", "qual o seu nome?"...),
+// e não só os nomes padrão do Meta (full_name, phone_number). Por isso
+// normaliza cada nome (minúsculas, sem acentos) e procura por palavras
+// (nome, telefone/celular/whatsapp, email, empresa) em vez de só igualdade
+// exata. Os campos que não são nome/telefone/email/empresa vão para
+// custom_fields, como antes.
+function normalizeFieldKey(k) {
+  return String(k || '').toLowerCase()
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
 function mapMetaLeadFields(fieldData, extra) {
   const byName = {};
-  for (const f of (fieldData || [])) byName[String(f.name || '').toLowerCase()] = Array.isArray(f.values) ? f.values[0] : (f.values || '');
+  for (const f of (fieldData || [])) {
+    const key = normalizeFieldKey(f.name);
+    if (!key) continue;
+    const v = Array.isArray(f.values) ? f.values[0] : (f.values || '');
+    if (!(key in byName)) byName[key] = v;
+  }
+  const findField = (tests) => {
+    for (const t of tests) {
+      for (const k of Object.keys(byName)) {
+        if (t(k) && byName[k] !== undefined && String(byName[k]).trim() !== '') return String(byName[k]);
+      }
+    }
+    return '';
+  };
+  // Nome: primeiro os nomes exatos/padrão; depois qualquer campo com
+  // "nome" que não seja o nome de outra pessoa ("nome do amor", "nome do
+  // noivo/noiva" são do parceiro, não do lead).
+  const name = findField([
+    (k) => ['full_name', 'name', 'nome', 'nome_completo'].includes(k),
+    (k) => k.startsWith('nome') && !k.includes('amor') && !k.includes('noivo') && !k.includes('noiva'),
+    (k) => k.includes('nome') && !k.includes('amor') && !k.includes('noivo') && !k.includes('noiva'),
+  ]);
+  const phone = findField([
+    (k) => ['phone_number', 'phone', 'telefone', 'celular', 'whatsapp'].includes(k),
+    (k) => k.includes('telefone') || k.includes('celular') || k.includes('whatsapp') || k.includes('phone'),
+  ]);
+  const email = findField([
+    (k) => ['email', 'e_mail'].includes(k),
+    (k) => k.includes('email') || k.includes('e_mail'),
+  ]);
+  const companyName = findField([
+    (k) => ['company_name', 'company', 'empresa'].includes(k),
+    (k) => k.includes('empresa') || k.includes('company'),
+  ]);
   const custom = {};
   for (const [k, v] of Object.entries(byName)) {
-    if (!['full_name', 'name', 'phone_number', 'phone', 'email', 'company_name', 'company'].includes(k)) custom[k] = v;
+    if (!['full_name', 'name', 'nome', 'nome_completo', 'phone_number', 'phone', 'telefone', 'celular', 'whatsapp', 'email', 'e_mail', 'company_name', 'company', 'empresa'].includes(k)) custom[k] = v;
   }
   return {
-    name: byName.full_name || byName.name || '',
-    phone: byName.phone_number || byName.phone || '',
-    email: byName.email || '',
-    company_name: byName.company_name || byName.company || '',
+    name, phone, email,
+    company_name: companyName,
     custom_fields: custom,
     ...(extra || {}),
   };
 }
 // Puxa os leads do formulário escolhido (GET /{form_id}/leads) e importa os novos.
 async function syncMetaFormLeads(companyId, cfg, tok) {
-  if (!cfg || !cfg.form_id || !tok) return { imported: 0, duplicates: 0, invalid: 0, received: 0 };
+  if (!cfg || !cfg.form_id || !tok) return { imported: 0, duplicates: 0, invalid: 0, skipped_other_campaign: 0, received: 0 };
   // Ler os leads do formulário também exige o token da Página.
   const pageToken = cfg.page_id ? await getPageToken(companyId, cfg.page_id, tok.access_token) : null;
   const data = await graphGet('/' + cfg.form_id + '/leads', pageToken || tok.access_token, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id', limit: 100 });
@@ -559,11 +630,11 @@ async function syncMetaFormLeads(companyId, cfg, tok) {
     const ins = await fetchMetaInsights(companyId, cfg, { force: false });
     for (const c of (ins.campaigns || [])) if (c.id) campNames[c.id] = c.name;
   } catch { /* o nome da campanha é opcional */ }
-  let imported = 0, duplicates = 0, invalid = 0;
+  let imported = 0, duplicates = 0, invalid = 0, skippedOtherCampaign = 0;
   for (const row of (data.data || [])) {
     // Com campanha escolhida, só importam os leads dessa campanha:
     // o formulário é partilhado por várias campanhas.
-    if (cfg.campaign_id && row.campaign_id && String(row.campaign_id) !== String(cfg.campaign_id)) continue;
+    if (cfg.campaign_id && row.campaign_id && String(row.campaign_id) !== String(cfg.campaign_id)) { skippedOtherCampaign++; continue; }
     const mapped = mapMetaLeadFields(row.field_data, {
       meta_lead_id: row.id || null,
       meta_campaign_id: row.campaign_id || null,
@@ -576,7 +647,7 @@ async function syncMetaFormLeads(companyId, cfg, tok) {
     const r = await insertLeadDeduped(companyId, mapped);
     if (r.duplicate) duplicates++; else imported++;
   }
-  return { imported, duplicates, invalid, received: (data.data || []).length };
+  return { imported, duplicates, invalid, skipped_other_campaign: skippedOtherCampaign, received: (data.data || []).length };
 }
 
 // --- Contrato da API do dono (como no WorkHub do Muse) ----------------------
@@ -970,13 +1041,30 @@ async function handleRequest(req, res) {
             const pt = pageTokens.find((t) => String(t.page_id) === String(pageId));
             if (!pt) { console.error('[meta] webhook: sem token da Página', pageId); continue; }
             let pageToken;
-            try { pageToken = decryptMetaToken(pt.access_token_encrypted); } catch { continue; }
-            const lead = await graphGet('/' + change.value.leadgen_id, pageToken, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id' });
+            try { pageToken = decryptMetaToken(pt.access_token_encrypted); } catch {
+              await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: 0, duplicates: 0, invalid: 1, note: 'Não foi possível desencriptar o token da Página. Desliga e volta a ligar o Facebook.' }).catch(() => {});
+              continue;
+            }
+            let lead;
+            try {
+              lead = await graphGet('/' + change.value.leadgen_id, pageToken, { fields: 'created_time,field_data,ad_id,adset_id,campaign_id' });
+            } catch (e) {
+              // Leads de teste da ferramenta do Meta nem sempre são legíveis
+              // pela API — e um token sem leads_retrieval também falha aqui.
+              // Antes isto caía no catch geral sem deixar rasto; agora fica
+              // no Registo de sincronizações, com a causa.
+              console.error('[meta] webhook: ler lead falhou:', e.message);
+              await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: 0, duplicates: 0, invalid: 1, note: 'O Meta avisou de um lead novo, mas não foi possível lê-lo: ' + metaErrorText(e, 'Erro do Meta') + ' (Os leads de teste da ferramenta do Meta nem sempre são legíveis pela API — testa com um lead real de anúncio.)' }).catch(() => {});
+              continue;
+            }
             const cfg = await db.findOne('meta_configs', { company_id: pt.company_id }).catch(() => null);
             // Com campanha escolhida, ignora leads de outras campanhas
             // que usam o mesmo formulário.
             const leadCampaignId = lead.campaign_id || change.value.campaign_id || null;
-            if (cfg && cfg.campaign_id && leadCampaignId && String(leadCampaignId) !== String(cfg.campaign_id)) continue;
+            if (cfg && cfg.campaign_id && leadCampaignId && String(leadCampaignId) !== String(cfg.campaign_id)) {
+              await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: 0, duplicates: 0, invalid: 0, note: 'Lead ignorado: é de outra campanha (' + leadCampaignId + '), não da campanha escolhida (' + cfg.campaign_id + ').' }).catch(() => {});
+              continue;
+            }
             const mapped = mapMetaLeadFields(lead.field_data, {
               meta_lead_id: lead.id || change.value.leadgen_id,
               meta_campaign_id: leadCampaignId,
@@ -986,9 +1074,12 @@ async function handleRequest(req, res) {
               ad: lead.ad_id || change.value.ad_id || null,
               lead_date: lead.created_time || null, source: 'meta_ads',
             });
-            if (!mapped.name && !mapped.phone && !mapped.email) continue;
+            if (!mapped.name && !mapped.phone && !mapped.email) {
+              await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: 0, duplicates: 0, invalid: 1, note: 'Lead recebido do Meta sem nome, telefone ou email reconhecíveis. Campos recebidos: ' + JSON.stringify(lead.field_data || []).slice(0, 300) }).catch(() => {});
+              continue;
+            }
             const result = await insertLeadDeduped(pt.company_id, mapped);
-            await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: result.duplicate ? 0 : 1, duplicates: result.duplicate ? 1 : 0, invalid: 0 });
+            await db.insert('meta_sync_log', { company_id: pt.company_id, kind: 'webhook', received: 1, imported: result.duplicate ? 0 : 1, duplicates: result.duplicate ? 1 : 0, invalid: 0, note: null });
           }
         }
       } catch (e) { console.error('[meta] webhook leadgen falhou:', e.message); }
@@ -1599,6 +1690,54 @@ async function handleRequest(req, res) {
         scopes: tok ? (tok.scopes || null) : null,
       });
     }
+    // GET /api/crm/meta/oauth/diagnose — "Testar ligação": verifica, passo a
+    // passo, token do utilizador, token da Página, subscrição da Página ao
+    // webhook (/{page_id}/subscribed_apps) e leitura de leads do formulário
+    // (/{form_id}/leads, só 1, para testar a permissão leads_retrieval).
+    // Devolve cada passo com ok true/false e a causa, para o utilizador ver
+    // onde é que o fluxo parte — em vez de adivinhar com "0 leads".
+    if (method === 'GET' && pathname === '/api/crm/meta/oauth/diagnose') {
+      const cfg = await db.findOne('meta_configs', { company_id: companyId }).catch(() => null);
+      const steps = [];
+      const tok = await ensureFreshMetaToken(companyId);
+      if (!tok) {
+        steps.push({ key: 'token', label: 'Token do Facebook', ok: false, detail: 'Facebook não ligado. Clica em "Conectar com o Facebook".' });
+        return sendJson(res, 200, { ok: true, steps, configured: Boolean(cfg), form_leads_count: null });
+      }
+      steps.push({ key: 'token', label: 'Token do Facebook', ok: true, detail: 'Ligado como ' + (tok.facebook_user_name || tok.facebook_user_id || 'utilizador') + (tok.token_expires_at ? (' (válido até ' + tok.token_expires_at + ')') : '') });
+      if (!cfg || !cfg.page_id || !cfg.form_id) {
+        steps.push({ key: 'config', label: 'Conta, campanha, Página e formulário', ok: false, detail: 'Falta escolher a conta, a campanha, a Página e o formulário e clicar em "Guardar seleção".' });
+        return sendJson(res, 200, { ok: true, steps, configured: Boolean(cfg), form_leads_count: null });
+      }
+      steps.push({ key: 'config', label: 'Conta, campanha, Página e formulário', ok: true, detail: (cfg.campaign_name || cfg.campaign_id || '—') + ' · ' + (cfg.page_name || cfg.page_id || '—') + ' · ' + (cfg.form_name || cfg.form_id || '—') });
+      const pageToken = await getPageToken(companyId, cfg.page_id, tok.access_token);
+      if (!pageToken) {
+        steps.push({ key: 'page_token', label: 'Token da Página', ok: false, detail: 'Não há token da Página guardado. Desliga e volta a ligar o Facebook.' });
+        return sendJson(res, 200, { ok: true, steps, configured: true, form_leads_count: null });
+      }
+      steps.push({ key: 'page_token', label: 'Token da Página', ok: true, detail: 'Token da Página disponível para ' + (cfg.page_name || cfg.page_id) + '.' });
+      try {
+        const subs = await graphGet('/' + cfg.page_id + '/subscribed_apps', pageToken, {});
+        const mine = (subs.data || []).find((a) => String(a.id) === String(process.env.META_APP_ID));
+        if (mine) {
+          steps.push({ key: 'subscribed', label: 'Página subscrita ao webhook', ok: true, detail: 'A Página está subscrita à app WORKHUB (campos: ' + ((mine.subscribed_fields || []).join(', ') || 'leadgen') + ').' });
+        } else {
+          steps.push({ key: 'subscribed', label: 'Página subscrita ao webhook', ok: false, detail: 'A Página NÃO está subscrita à app WORKHUB. Volta a clicar em "Guardar seleção" — se continuar a falhar, vê a mensagem de erro que aparece agora ao guardar.' });
+        }
+      } catch (e) {
+        steps.push({ key: 'subscribed', label: 'Página subscrita ao webhook', ok: false, detail: 'Não foi possível verificar: ' + metaErrorText(e, 'Erro do Meta') });
+      }
+      let formLeadsCount = null;
+      try {
+        const total = await graphGet('/' + cfg.form_id + '/leads', pageToken, { fields: 'id,campaign_id', limit: 100 });
+        formLeadsCount = (total.data || []).length;
+        const fromCampaign = (total.data || []).filter((r) => !cfg.campaign_id || !r.campaign_id || String(r.campaign_id) === String(cfg.campaign_id)).length;
+        steps.push({ key: 'leads_read', label: 'Leitura dos leads do formulário', ok: true, detail: 'O Meta devolveu ' + formLeadsCount + ' lead(s) do formulário (primeiros 100)' + (cfg.campaign_id ? (', ' + fromCampaign + ' da campanha escolhida') : '') + '. Se for 0, o formulário ainda não tem leads — um lead novo de anúncio é o teste definitivo.' });
+      } catch (e) {
+        steps.push({ key: 'leads_read', label: 'Leitura dos leads do formulário', ok: false, detail: metaErrorText(e, 'Não foi possível ler os leads do formulário') });
+      }
+      return sendJson(res, 200, { ok: true, steps, configured: true, form_leads_count: formLeadsCount });
+    }
     // POST /api/crm/meta/oauth/disconnect — apaga os tokens e desliga.
     if (method === 'POST' && pathname === '/api/crm/meta/oauth/disconnect') {
       await db.remove('meta_oauth_tokens', companyId).catch(() => {});
@@ -1682,20 +1821,38 @@ async function handleRequest(req, res) {
         form_id: String(body.form_id), form_name: body.form_name || null,
         status: 'connected', oauth_status: 'connected',
       });
-      // Inscreve a Página no webhook leadgen (melhor esforço: falha sem
-      // App Review aprovado ou sem subscrição — o sync manual continua).
+      // Inscreve a Página no webhook leadgen. Sem esta subscrição o Meta
+      // NUNCA envia os leads em tempo real, mesmo com o campo leadgen
+      // assinado no painel da app. Antes falhava em silêncio ("melhor
+      // esforço") e o utilizador só via "(webhook ainda não foi ativado)".
+      // Agora o erro real volta na resposta, para o botão "Testar ligação"
+      // e a mensagem o mostrarem.
       let webhookSubscribed = false;
+      let webhookError = null;
       try {
         const pts = await db.list('meta_page_tokens', { company_id: companyId });
         const pt = pts.find((t) => String(t.page_id) === String(body.page_id));
-        if (pt) {
+        if (!pt) {
+          webhookError = 'Não há token da Página guardado para esta Página. Desliga e volta a ligar o Facebook.';
+        } else {
           const pageToken = decryptMetaToken(pt.access_token_encrypted);
-          await graphPost('/' + body.page_id + '/subscribed_apps', pageToken, { subscribed_fields: 'leadgen' });
+          // O Meta às vezes demora muito a responder aqui; sem limite, o
+          // "Guardar seleção" ficava pendurado e o utilizador não sabia se
+          // tinha guardado. 15 s chegam — se expirar, a seleção já está
+          // guardada e o erro diz para tentar outra vez.
+          await withTimeout(
+            graphPost('/' + body.page_id + '/subscribed_apps', pageToken, { subscribed_fields: 'leadgen' }),
+            15000,
+            'O Meta demorou demasiado a responder à subscrição da Página (tempo esgotado).',
+          );
           webhookSubscribed = true;
         }
-      } catch (e) { console.error('[meta] subscrever Página falhou:', e.message); }
+      } catch (e) {
+        webhookError = metaErrorText(e, 'Não foi possível subscrever a Página ao webhook');
+        console.error('[meta] subscrever Página falhou:', e.message);
+      }
       await db.audit('client:' + companyId, 'escolher_meta_oauth', companyId, { ad_account_id: body.ad_account_id, campaign_id: body.campaign_id, page_id: body.page_id, form_id: body.form_id });
-      return sendJson(res, 200, { ok: true, meta: cfg, webhook_subscribed: webhookSubscribed });
+      return sendJson(res, 200, { ok: true, meta: cfg, webhook_subscribed: webhookSubscribed, webhook_error: webhookError });
     }
     // GET /api/crm/meta/insights — relatório da campanha (ao vivo quando há
     // token; dados guardados quando não há). Cache de 60 s no servidor.
@@ -1716,11 +1873,25 @@ async function handleRequest(req, res) {
       try { insights = await fetchMetaInsights(companyId, cfg, { force: true }); } catch (e) {
         return metaErrorResponse(res, e, 'Não foi possível ler os dados do Meta');
       }
-      let leadSync = { imported: 0, duplicates: 0, invalid: 0, received: 0 };
-      if (tok && cfg && cfg.form_id) {
-        try { leadSync = await syncMetaFormLeads(companyId, cfg, tok); } catch (e) { console.error('[meta] sync de leads falhou:', e.message); }
+      let leadSync = { imported: 0, duplicates: 0, invalid: 0, skipped_other_campaign: 0, received: 0, error: null };
+      let syncNote = null;
+      if (!tok) {
+        leadSync.error = 'Facebook não ligado. Clica em "Conectar com o Facebook".';
+        syncNote = leadSync.error;
+      } else if (!cfg || !cfg.form_id) {
+        leadSync.error = 'Escolhe primeiro a conta, a campanha, a Página e o formulário.';
+        syncNote = leadSync.error;
+      } else {
+        try { leadSync = await syncMetaFormLeads(companyId, cfg, tok); } catch (e) {
+          // Antes isto era engolido em silêncio e devolvia "0 novos,
+          // 0 duplicados" — o que parecia sucesso sem leads. Agora o erro
+          // real do Meta fica no registo e na resposta.
+          console.error('[meta] sync de leads falhou:', e.message);
+          leadSync.error = metaErrorText(e, 'Não foi possível ler os leads do formulário');
+          syncNote = leadSync.error;
+        }
       }
-      await db.insert('meta_sync_log', { company_id: companyId, kind: 'sync', received: leadSync.received, imported: leadSync.imported, duplicates: leadSync.duplicates, invalid: leadSync.invalid });
+      await db.insert('meta_sync_log', { company_id: companyId, kind: 'sync', received: leadSync.received, imported: leadSync.imported, duplicates: leadSync.duplicates, invalid: leadSync.invalid, note: syncNote });
       if (cfg) await db.update('meta_configs', companyId, { last_sync_at: new Date().toISOString() });
       return sendJson(res, 200, { ok: true, insights, leads: leadSync, synced_at: new Date().toISOString() });
     }
