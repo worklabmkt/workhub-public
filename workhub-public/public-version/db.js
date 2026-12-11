@@ -97,6 +97,10 @@ const COLUMNS = {
     id: 'TEXT PRIMARY KEY', company_id: 'TEXT NOT NULL', kind: 'TEXT',
     received: 'INTEGER NOT NULL DEFAULT 0', imported: 'INTEGER NOT NULL DEFAULT 0',
     duplicates: 'INTEGER NOT NULL DEFAULT 0', invalid: 'INTEGER NOT NULL DEFAULT 0',
+    // Nota com a causa quando algo falha (ex.: erro do Meta, lead sem
+    // nome/telefone, lead de outra campanha). Sem ela, as falhas eram
+    // invisíveis no Registo de sincronizações.
+    note: 'TEXT',
     created_at: 'TEXT NOT NULL',
   },
   custom_fields: {
@@ -217,6 +221,8 @@ async function initPostgres() {
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "reach" INTEGER NOT NULL DEFAULT 0');
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "status" TEXT');
   await pool.query('ALTER TABLE "meta_campaigns" ADD COLUMN IF NOT EXISTS "updated_at" TEXT');
+  // Nota no registo de sincronizações (diagnóstico do webhook/sync).
+  await pool.query('ALTER TABLE "meta_sync_log" ADD COLUMN IF NOT EXISTS "note" TEXT');
 }
 
 function pgRow(table, row) {
