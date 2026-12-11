@@ -287,3 +287,9 @@ tbody tr:hover{background:rgb(255 255 255 / .02)}
   .dash-bottom{grid-template-columns:1fr}
   .funnel-row{grid-template-columns:110px 1fr 24px 40px 96px}
 }
+
+/* WhatsApp — bolhas de mensagem da conversa */
+.wa-msg{max-width:78%;padding:10px 12px;border-radius:12px;margin:10px 0;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.wa-msg-in{background:var(--surface-alt);border:1px solid var(--border);margin-right:auto;border-bottom-left-radius:4px}
+.wa-msg-out{background:rgb(197 163 107 / .18);border:1px solid rgb(197 163 107 / .45);margin-left:auto;border-bottom-right-radius:4px}
+.wa-msg .small{margin-top:4px}
